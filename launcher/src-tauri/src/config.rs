@@ -307,7 +307,6 @@ pub fn is_launcher_exe(path: &Path) -> bool {
         .and_then(|n| n.to_str())
         .is_some_and(|n| {
             n.eq_ignore_ascii_case("guinness-launcher.exe")
-                || n.eq_ignore_ascii_case("guinness-launcher.exe")
                 || n.eq_ignore_ascii_case("whiskey-launcher.exe")
                 || n.eq_ignore_ascii_case("larp-launcher.exe")
                 || n.eq_ignore_ascii_case("vodka-launcher.exe")

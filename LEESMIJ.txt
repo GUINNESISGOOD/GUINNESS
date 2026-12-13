@@ -1,29 +1,29 @@
 Guinness Launcher v0.1
 ======================
 
-Een eigen build. De basis komt van Whiskey en VODKA (GPL-3.0).
-Die credits blijven: Skuza en VODKA, en Whiskey / frizzynero.
+A community build. The base comes from Whiskey and VODKA (GPL-3.0).
+Credits stay with Skuza and VODKA, and Whiskey / frizzynero.
 
-Uitpakken
+Unpacking
 ---------
-Pak de zip uit, of gebruik de map C:\Games\Guinness.
-Laat guinness-launcher.exe, guinness.exe, de shader-map en LICENSE bij elkaar.
+Unzip the archive, or use the folder C:\Games\Guinness.
+Keep guinness-launcher.exe, guinness.exe, the shader folder and LICENSE together.
 
-Starten
+Starting
+--------
+Start guinness-launcher.exe. It always starts the guinness.exe next to it.
+Point it at your game folder. Runtimes are downloaded the first time.
+
+Folders
 -------
-Start guinness-launcher.exe. Die start altijd de guinness.exe ernaast.
-Wijs de game-map aan. Runtimes worden de eerste keer zelf opgehaald.
-
-Mappen
-------
-Alles van deze build staat los van andere installs:
+Everything of this build is separate from other installs:
 - C:\Games\Guinness\logs
-- C:\Games\Guinness\data          (saves en settings)
-- C:\Games\Guinness\cache         (shaders en pipelines)
+- C:\Games\Guinness\data          (saves and settings)
+- C:\Games\Guinness\cache         (shaders and pipelines)
 
-Je oude saves worden één keer gekopieerd, niet verplaatst.
+Old saves are copied once, not moved.
 
-In de game
-----------
-F9 toont Guinness v0.1 met de commit en de datum.
-F10 is het beeldmenu.
+In the game
+-----------
+F9 shows Guinness v0.1 with the commit and the date.
+F10 is the graphics menu.
