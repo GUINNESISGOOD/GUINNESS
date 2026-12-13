@@ -3752,7 +3752,7 @@ function drawUpdateUi(): void {
     railBtn.classList.toggle('has-update', Boolean(updateInfo?.updateAvailable))
     if (!boot.updatesEnabled) {
       railBtn.title = 'No release repository configured'
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Local build</span>`
+      railBtn.innerHTML = `<span class="rail-update-ver">${esc(boot.buildLabel || version)}</span><span class="rail-update-label">Local build</span>`
     } else if (updateInstalling) {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Updating…</span>`
     } else if (updateChecking) {
@@ -4353,7 +4353,10 @@ function mountShell(): void {
               <rect x="9" y="10" width="11" height="11" rx="2" transform="rotate(-22 14 15)" fill="currentColor" fill-opacity=".65"/>
               <path d="M7 27H25" stroke="var(--bg)" stroke-width="1.5"/>
             </svg>
-            <span class="wordmark-name" data-tauri-drag-region>Guinness Launcher</span>
+            <span class="wordmark-copy">
+              <span class="wordmark-name" data-tauri-drag-region>Guinness Launcher</span>
+              <span class="wordmark-build" id="wordmark-build"></span>
+            </span>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="Primary views">
             ${TABS.map(
@@ -4434,6 +4437,8 @@ async function main(): Promise<void> {
   mountShell()
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
+  const build = el('wordmark-build')
+  if (build) build.textContent = boot.buildLabel
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([

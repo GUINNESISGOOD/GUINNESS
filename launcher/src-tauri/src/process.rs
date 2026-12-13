@@ -626,10 +626,11 @@ impl Runner {
         }
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
-        let log = OpenOptions::new()
+        let mut log = OpenOptions::new()
             .create(true)
             .append(true)
             .open(logs.join("launcher.log"))?;
+        let _ = writeln!(log, "{}", crate::build_label::banner());
         let mut output = Output {
             app,
             log,

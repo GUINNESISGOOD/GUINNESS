@@ -70,6 +70,7 @@ export interface Definition {
 
 export interface Bootstrap {
   appVersion: string
+  buildLabel: string
   updatesEnabled: boolean
   config: Config
   configPath: string

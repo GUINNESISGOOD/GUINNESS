@@ -163,6 +163,18 @@ select:disabled {
   min-width: 0;
 }
 
+.wordmark-copy {
+  min-width: 0;
+}
+
+.wordmark-build {
+  display: block;
+  margin-top: 2px;
+  font: 11px/1.2 system-ui, sans-serif;
+  color: var(--fg-muted);
+  letter-spacing: 0;
+}
+
 .rail-nav {
   gap: 3px;
 }

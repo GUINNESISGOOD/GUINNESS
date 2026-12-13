@@ -746,6 +746,18 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            rows.push(Row {
+                band: Band::Plain,
+                spans: vec![span(0, "Guinness build", Tone::Dim)],
+            });
+            let banner = crate::overlay::build_banner();
+            let detail = banner.strip_prefix("Guinness build ").unwrap_or("");
+            if !detail.is_empty() {
+                rows.push(Row {
+                    band: Band::Plain,
+                    spans: vec![span(0, detail, Tone::Dim)],
+                });
+            }
             if let Some([rw, rh, ow, oh]) = crate::dlss::dispatch_sizes() {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }

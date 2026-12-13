@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bindings;
+mod build_label;
 mod config;
 mod hardware;
 mod pcsetup;
@@ -39,6 +40,7 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
 #[serde(rename_all = "camelCase")]
 struct Bootstrap {
     app_version: String,
+    build_label: String,
     updates_enabled: bool,
     config: Config,
     config_path: PathBuf,
@@ -55,6 +57,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     };
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
+        build_label: build_label::banner(),
         updates_enabled: !updater::REPO.is_empty(),
         config,
         config_path: state.base.join("launcher-config.json"),

@@ -118,6 +118,40 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
+/// "Guinness build", then the short hash and the build date. The F9 panel
+/// is 30 columns, so the date there uses a two-digit year.
+static BUILD_TITLE: &str = "Guinness build";
+static BUILD_DETAIL: Mutex<String> = Mutex::new(String::new());
+
+/// Remembers the label drawn on F9 and written at the top of a run's log.
+pub fn set_build_label(detail: String) {
+    *BUILD_DETAIL.lock().unwrap_or_else(|e| e.into_inner()) = detail;
+}
+
+pub fn build_banner() -> String {
+    let detail = BUILD_DETAIL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if detail.is_empty() {
+        BUILD_TITLE.to_owned()
+    } else {
+        format!("{BUILD_TITLE} {detail}")
+    }
+}
+
+/// Hash and date from `WHISKEY_BUILD_ID` (`<12 hex>-<yyyymmddhhmmss>`, or `dev`).
+pub fn build_detail(id: &str) -> String {
+    let id = id.trim().trim_start_matches("WHISKEY-BUILD-ID:").trim_end_matches(';');
+    if id.is_empty() || id == "dev" {
+        return "dev".to_owned();
+    }
+    let (hash, stamp) = id.split_once('-').unwrap_or((id, ""));
+    let hash: String = hash.chars().take(7).collect();
+    if stamp.len() >= 8 && stamp.as_bytes().iter().take(8).all(|b| b.is_ascii_digit()) {
+        format!("{hash} {}-{}-{}", &stamp[6..8], &stamp[4..6], &stamp[0..4])
+    } else {
+        hash
+    }
+}
+
 fn put(place: Place, panel: Panel) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1158,5 +1192,11 @@ mod theme_tests {
         assert_eq!(custom.accent, [0xff, 0x55, 0x00]);
         assert_eq!(custom.ok, [0x00, 0xff, 0x88]);
         assert_eq!(custom.fg, OverlayPalette::OBSIDIAN.fg);
+    }
+
+    #[test]
+    fn build_detail_is_a_short_hash_and_a_day_first_date() {
+        assert_eq!(super::build_detail("0e2734b42b42-20261213222030"), "0e2734b 13-12-2026");
+        assert_eq!(super::build_detail("dev"), "dev");
     }
 }

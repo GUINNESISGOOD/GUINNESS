@@ -257,6 +257,9 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    let detail = larp_gpu::overlay::build_detail(env!("WHISKEY_BUILD_ID"));
+    larp_gpu::overlay::set_build_label(detail);
+    tracing::info!("{}", larp_gpu::overlay::build_banner());
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(
