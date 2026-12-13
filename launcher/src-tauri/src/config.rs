@@ -197,6 +197,11 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                if let Some(dir) = beside.as_deref()
+                    && use_bundled_engine(&mut config.paths, dir)
+                {
+                    dirty = true;
+                }
                 let clamped = config.launch.subrender_workers.clamp(5, 8);
                 if clamped != config.launch.subrender_workers {
                     config.launch.subrender_workers = clamped;
@@ -406,6 +411,31 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The engine that belongs to this launcher: `whiskey.exe` in the same folder
+/// as `guinness-launcher.exe`. A saved path is ignored.
+pub fn bundled_engine(launcher_dir: &Path) -> Result<PathBuf> {
+    let engine = launcher_dir.join("whiskey.exe");
+    ensure!(
+        engine.is_file(),
+        "whiskey.exe is missing next to the launcher (expected {}).",
+        engine.display()
+    );
+    Ok(engine)
+}
+
+/// Points `paths.larp_exe` at [`bundled_engine`] when that file exists.
+/// Returns whether the saved path was replaced. Does not touch saves or settings.
+pub fn use_bundled_engine(paths: &mut Paths, launcher_dir: &Path) -> bool {
+    let Ok(engine) = bundled_engine(launcher_dir) else {
+        return false;
+    };
+    if paths.larp_exe == engine {
+        return false;
+    }
+    paths.larp_exe = engine;
+    true
+}
+
 pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     let is_legacy_name = paths
         .larp_exe
@@ -486,6 +516,20 @@ mod tests {
         };
         assert!(migrate_core_exe(&mut paths, None));
         assert_eq!(paths.larp_exe, whiskey);
+    }
+
+    #[test]
+    fn saved_engine_path_is_replaced_by_the_copy_beside_the_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundled = dir.path().join("whiskey.exe");
+        fs::write(&bundled, b"ours").unwrap();
+        let mut paths = Paths {
+            larp_exe: PathBuf::from(r"C:\Users\user\Downloads\whiskey-win64\whiskey.exe"),
+            ..Paths::default()
+        };
+        assert!(use_bundled_engine(&mut paths, dir.path()));
+        assert_eq!(paths.larp_exe, bundled);
+        assert!(!use_bundled_engine(&mut paths, dir.path()));
     }
 
     #[test]

@@ -612,13 +612,19 @@ impl Runner {
         &self,
         app: AppHandle,
         base: &Path,
-        config: Config,
+        mut config: Config,
         kind: Kind,
         changes: Values,
     ) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
+        let launcher_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_owned))
+            .context("Locating guinness-launcher.exe")?;
+        let engine = config::bundled_engine(&launcher_dir)?;
+        config.paths.larp_exe = engine;
         let root = runtime_dir(&config.paths.larp_exe)?;
         let first = prepare_command(&config, &root, kind)?;
         if kind == Kind::Play {
@@ -631,6 +637,7 @@ impl Runner {
             .append(true)
             .open(logs.join("launcher.log"))?;
         let _ = writeln!(log, "{}", crate::build_label::banner());
+        let _ = writeln!(log, "engine: {}", config.paths.larp_exe.display());
         let mut output = Output {
             app,
             log,
@@ -652,11 +659,7 @@ impl Runner {
         let runner = self.clone();
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
-            output.note(format!(
-                "{} • {}",
-                kind.label(),
-                config.paths.larp_exe.display()
-            ));
+            output.note(format!("engine: {}", config.paths.larp_exe.display()));
             let result = runner.run(first, &config, &root, &mut output);
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
