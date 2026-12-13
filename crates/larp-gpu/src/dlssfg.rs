@@ -94,8 +94,21 @@ use windows::core::Interface;
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
-/// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (a 6x rate: five pictures).
+/// `LARP_FG_6X=0` keeps the old 4x ceiling.
+const MOST_GENERATED: u32 = 5;
+
+fn fg_cap_from(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        Some("0" | "off" | "OFF") => 3,
+        _ => MOST_GENERATED,
+    }
+}
+
+fn fg_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| fg_cap_from(std::env::var("LARP_FG_6X").ok().as_deref()))
+}
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -217,7 +230,7 @@ fn most_now(generator: Generator, offered: u32) -> u32 {
 /// back an offered multiplier. For FSR `offered`.
 fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
     match generator {
-        Generator::Dlss => offered.max(said).min(MOST_GENERATED),
+        Generator::Dlss => offered.max(said).min(fg_cap()),
         Generator::Fsr => offered,
     }
 }
@@ -254,7 +267,7 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    ASKED.store(count.min(fg_cap()), Relaxed);
     wanted().1
 }
 
@@ -458,10 +471,10 @@ fn available_dlss() -> Result<u32, String> {
     }
     // The MFG Unlocker generates up to 4x whatever Streamline reports (#198).
     if crate::streamline::mfg_unlocker_loaded() {
-        return Ok(MOST_GENERATED);
+        return Ok(fg_cap());
     }
     // One until Streamline says more ([`DLSS_MOST`]).
-    Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)))
+    Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, fg_cap())))
 }
 
 /// The most frames FSR generates to one of the title's, or why it is not
@@ -2226,7 +2239,15 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+    use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, fg_cap_from, recent_presents};
+
+    #[test]
+    fn six_x_stays_available_unless_the_switch_is_off() {
+        assert_eq!(fg_cap_from(None), 5);
+        assert_eq!(fg_cap_from(Some("1")), 5);
+        assert_eq!(fg_cap_from(Some("0")), 3);
+        assert_eq!(fg_cap_from(Some("off")), 3);
+    }
 
     #[test]
     fn dlss_status_separates_configured_and_reported_frames() {
