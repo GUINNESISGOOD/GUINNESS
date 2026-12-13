@@ -2109,7 +2109,61 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// range of entities streamed at all. The title drops the
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
+/// Address of the title's streaming motion state (`base + mip_counts.motion`).
+static MOTION: AtomicUsize = AtomicUsize::new(0);
+/// Distance factor while driving with VRAM room: 12% further before a band drops.
+const LOOKAHEAD_DISTANCE: f32 = 1.12;
+
+fn stream_lookahead_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_STREAM_LOOKAHEAD").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false")
+        )
+    })
+}
+
+/// Scale passed to the band thresholds. Smaller means a finer band at the
+/// same distance. While driving and the card is not under pressure, pull
+/// the bands out by [`LOOKAHEAD_DISTANCE`] and stop the title coarsening
+/// textures just because the camera is moving.
+fn lookahead_scale(scale: f32) -> f32 {
+    if !stream_lookahead_enabled() {
+        return scale;
+    }
+    let motion = MOTION.load(Ordering::Acquire);
+    if motion == 0 || !scale.is_finite() {
+        return scale;
+    }
+    let pressure = larp_hle::cardmem::pressure_level();
+    // SAFETY: the motion global for this build, laid out as the hook table says.
+    let (speed, lets, from) = unsafe {
+        (
+            std::ptr::read_unaligned((motion + 0x10) as *const f32),
+            std::ptr::read((motion + 0x1D) as *const u8),
+            std::ptr::read_unaligned((motion + 0x30) as *const f32),
+        )
+    };
+    let driving = speed.is_finite() && from.is_finite() && speed > 0.0 && speed >= from;
+    if !driving {
+        return scale;
+    }
+    if pressure < 2 {
+        if lets != 0 {
+            unsafe { std::ptr::write((motion + 0x1D) as *mut u8, 0) };
+        }
+        scale * (1.0 / (LOOKAHEAD_DISTANCE * LOOKAHEAD_DISTANCE))
+    } else {
+        if lets == 0 {
+            unsafe { std::ptr::write((motion + 0x1D) as *mut u8, 1) };
+        }
+        scale
+    }
+}
+
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
+    let scale = lookahead_scale(scale);
     let x = d2 * scale;
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
@@ -2140,6 +2194,9 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::replace(base + f.rva, f.entry, stream_band as *const () as usize) } {
         Ok(()) => {
             larp_hle::cardmem::texture_drop_placed();
+            if let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) {
+                MOTION.store(base + m.motion, Ordering::Release);
+            }
             tracing::debug!("hook: tex_stream_band_from_thresholds at title+{:#x} replaced (texture detail)", f.rva);
         }
         Err(e) => tracing::warn!("hook: tex_stream_band_from_thresholds at title+{:#x} not replaced: {e}; {WITHOUT}", f.rva),
@@ -2238,6 +2295,14 @@ mod band_hold_tests {
         assert!(!keep_finer_band(2, 3, 0, 0));
         assert!(!keep_finer_band(3, 2, 0, BAND_HOLD_FRAMES));
         assert!(!keep_finer_band(4, 3, 0, 0));
+    }
+
+    #[test]
+    fn lookahead_reaches_twelve_percent_further_in_distance() {
+        let scale = 1.0_f32;
+        let pulled = scale / (super::LOOKAHEAD_DISTANCE * super::LOOKAHEAD_DISTANCE);
+        let distance = (1.0_f32 / pulled).sqrt();
+        assert!((distance - super::LOOKAHEAD_DISTANCE).abs() < 0.001);
     }
 }
 
