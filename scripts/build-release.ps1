@@ -257,7 +257,7 @@ if ($shadowOd.Length -lt 32 -or $shadowOd.LastWriteTimeUtc -lt (Get-Item (Join-P
     throw "Blackwell shadow shader is incomplete, stale or identical to the optimized shader."
 }
 
-$package = 'whiskey-win64'
+$package = 'GuinnessLauncher-win64'
 $zipName = "$package.zip"
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package
@@ -265,7 +265,7 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('whiskey.exe', 'guinness-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('whiskey.exe', 'guinness-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md', 'LEESMIJ.txt')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|opus-COPYING|libdeflate-COPYING)\.txt$'
@@ -277,6 +277,7 @@ $copies = [ordered]@{
     'LICENSE' = 'LICENSE'
     'README.md' = 'README.md'
     'CHANGELOG.md' = 'CHANGELOG.md'
+    'LEESMIJ.txt' = 'LEESMIJ.txt'
     'scripts/get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'

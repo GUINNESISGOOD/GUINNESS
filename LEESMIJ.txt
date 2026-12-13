@@ -1,0 +1,31 @@
+Guinness Launcher
+===================
+
+Dit is een eigen build van Whiskey (GPL-3.0), gebaseerd op VODKA.
+Credits: Skuza en VODKA voor de basis, en Whiskey / frizzynero.
+
+Uitpakken
+---------
+Pak deze zip uit in een eigen map, niet in de game-map.
+Laat alle bestanden bij elkaar: guinness-launcher.exe, whiskey.exe,
+de shader-map en LICENSE.
+
+Starten
+-------
+Start guinness-launcher.exe (niet whiskey.exe).
+Wijs de game-map aan. De launcher haalt de grafische runtimes
+(Direct3D 12, DLSS, Streamline) de eerste keer zelf op.
+
+Saves
+-----
+Je bestaande saves en settings blijven waar ze zijn.
+Er wordt niets verplaatst. De launcher gebruikt nog steeds:
+- instellingen: de map data\7952987A\settings.ini naast de launcher
+  (of de map die je al had ingesteld)
+- game-saves: data\<titel-id>\saves, naast diezelfde data-map
+De Tauri-appnaam is niet veranderd (app.whiskey.launcher).
+
+In de game
+----------
+F9 toont "Guinness build" met de commit en de datum.
+F10 is het beeldmenu, daar zit ook frame generation (2x, 3x, 4x, 6x).
