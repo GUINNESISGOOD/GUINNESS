@@ -71,6 +71,14 @@ export interface Definition {
 export interface Bootstrap {
   appVersion: string
   buildLabel: string
+  folders: {
+    engine: string
+    data: string
+    saves: string
+    settings: string
+    cache: string
+    logs: string
+  }
   updatesEnabled: boolean
   config: Config
   configPath: string

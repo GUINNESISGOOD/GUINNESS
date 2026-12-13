@@ -127,61 +127,19 @@ pub struct Config {
 
 impl Config {
     pub fn initial(base: &Path) -> Self {
-        let from_env = |key| {
-            env::var_os(key)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
-        let cwd = env::current_dir().ok();
-        let launcher = env::current_exe().ok();
-        let beside = launcher.as_deref().and_then(Path::parent);
-        let game_dir = from_env("LARP_GAME_DIR")
-            .or_else(|| {
-                [cwd.as_deref(), beside, beside.and_then(Path::parent)]
-                    .into_iter()
-                    .flatten()
-                    .find(|dir| dir.join(GAME_EXE).is_file())
-                    .map(Path::to_owned)
-            })
+        let beside = env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned));
+        let larp_exe = beside
+            .filter(|dir| dir.join("guinness.exe").is_file())
+            .map(|dir| dir.join("guinness.exe"))
             .unwrap_or_default();
-        let larp_exe = [beside, cwd.as_deref(), Some(game_dir.as_path())]
-            .into_iter()
-            .flatten()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .flat_map(|dir| {
-                [
-                    dir.join("whiskey.exe"),
-                    dir.join("bin").join("whiskey.exe"),
-                    dir.join("larp.exe"),
-                    dir.join("bin").join("larp.exe"),
-                ]
-            })
-            .find(|file| file.is_file())
-            .unwrap_or_default();
-        let bindings = from_env("LARP_MNK_BINDINGS").unwrap_or_else(|| {
-            let file = game_dir.join("bindings.ini");
-            if file.is_absolute() && file.is_file() {
-                file
-            } else {
-                PathBuf::new()
-            }
-        });
-        let data_dir = from_env("LARP_DATA_DIR").unwrap_or_else(|| {
-            let packaged = game_dir.join("data");
-            if packaged.is_absolute() && packaged.is_dir() {
-                packaged
-            } else {
-                base.join("data")
-            }
-        });
         Self {
             paths: Paths {
-                game_dir,
+                game_dir: PathBuf::new(),
                 larp_exe,
-                data_dir,
-                bindings,
-                cache_dir: from_env("LARP_CACHE_DIR").unwrap_or_else(|| base.join("cache")),
-                shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
+                data_dir: base.join("data"),
+                bindings: PathBuf::new(),
+                cache_dir: base.join("cache"),
+                shader_replace: PathBuf::new(),
             },
             ..Self::default()
         }
@@ -349,6 +307,7 @@ pub fn is_launcher_exe(path: &Path) -> bool {
         .and_then(|n| n.to_str())
         .is_some_and(|n| {
             n.eq_ignore_ascii_case("guinness-launcher.exe")
+                || n.eq_ignore_ascii_case("guinness-launcher.exe")
                 || n.eq_ignore_ascii_case("whiskey-launcher.exe")
                 || n.eq_ignore_ascii_case("larp-launcher.exe")
                 || n.eq_ignore_ascii_case("vodka-launcher.exe")
@@ -376,11 +335,11 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Select the Whiskey executable (whiskey.exe)"
+                "Select the engine (guinness.exe)"
             );
             ensure!(
                 !is_launcher_exe(path),
-                "That is the launcher itself (guinness-launcher.exe). Select whiskey.exe instead."
+                "That is the launcher itself (guinness-launcher.exe). The engine is guinness.exe."
             );
         }
         "dataDir" => {
@@ -411,13 +370,13 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The engine that belongs to this launcher: `whiskey.exe` in the same folder
+/// The engine that belongs to this launcher: `guinness.exe` in the same folder
 /// as `guinness-launcher.exe`. A saved path is ignored.
 pub fn bundled_engine(launcher_dir: &Path) -> Result<PathBuf> {
-    let engine = launcher_dir.join("whiskey.exe");
+    let engine = launcher_dir.join("guinness.exe");
     ensure!(
         engine.is_file(),
-        "whiskey.exe is missing next to the launcher (expected {}).",
+        "guinness.exe is missing next to the launcher (expected {}).",
         engine.display()
     );
     Ok(engine)
@@ -445,7 +404,7 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     if is_legacy_name
         && let Some(parent) = paths.larp_exe.parent()
     {
-        let sibling = parent.join("whiskey.exe");
+        let sibling = parent.join("guinness.exe");
         if sibling.is_file() {
             paths.larp_exe = sibling;
             return true;
@@ -454,9 +413,9 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
     {
-        let beside_whiskey = dir.join("whiskey.exe");
-        if beside_whiskey.is_file() {
-            paths.larp_exe = beside_whiskey;
+        let beside_engine = dir.join("guinness.exe");
+        if beside_engine.is_file() {
+            paths.larp_exe = beside_engine;
             return true;
         }
     }
@@ -507,7 +466,7 @@ mod tests {
     fn migrates_legacy_larp_exe_to_whiskey_exe() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("larp.exe");
-        let whiskey = dir.path().join("whiskey.exe");
+        let whiskey = dir.path().join("guinness.exe");
         fs::write(&legacy, b"old").unwrap();
         fs::write(&whiskey, b"new").unwrap();
         let mut paths = Paths {
@@ -521,7 +480,7 @@ mod tests {
     #[test]
     fn saved_engine_path_is_replaced_by_the_copy_beside_the_launcher() {
         let dir = tempfile::tempdir().unwrap();
-        let bundled = dir.path().join("whiskey.exe");
+        let bundled = dir.path().join("guinness.exe");
         fs::write(&bundled, b"ours").unwrap();
         let mut paths = Paths {
             larp_exe: PathBuf::from(r"C:\Users\user\Downloads\whiskey-win64\whiskey.exe"),

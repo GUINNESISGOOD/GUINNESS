@@ -654,7 +654,7 @@ function getPageTitleHtml(): string {
   if (tab !== 'Play') return esc(tab)
   if (process?.active && process.kind === 'play') return 'Playing <b>GTA VI</b>'
   if (process?.active && process.kind === 'shaders') return 'Preparing <b>shaders</b>'
-  if (!ready) return "Set up <b>Guinness Launcher</b>"
+  if (!ready) return 'Set up <b>Guinness</b>'
   return 'Grand Theft Auto <b>VI</b>'
 }
 
@@ -663,7 +663,7 @@ function getTopbarSubtitle(): string {
     case 'Play':
       return ready
         ? 'Changes save automatically and apply on your next launch.'
-        : "Two steps: point Guinness Launcher at the game and at whiskey.exe. Everything else is set up for you."
+        : 'Two steps: point Guinness at the game folder. The engine next to the launcher is used automatically.'
     case 'Setup':
       return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
     case 'Settings':
@@ -1050,7 +1050,7 @@ function renderFirstRunSetup(): string {
         <li class="setup-step ${step2Done ? 'done' : step1Done ? 'now' : ''}">
           <span class="step-num">${step2Done ? icons.check : '2'}</span>
           <div class="step-copy">
-            <strong>Locate whiskey.exe</strong>
+            <strong>Game folder</strong>
             <small class="${pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
               step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? pathStates.larpExe.detail : 'Found automatically when placed beside the launcher',
             )}</small>
@@ -1834,7 +1834,7 @@ function renderAppearanceSection(): string {
               <label for="auto-update" class="setting-label">Automatic updates</label>
             </div>
             <p class="setting-desc">${boot.updatesEnabled
-              ? 'Install verified updates and restart Whiskey on startup. Leave off to review updates first.'
+              ? 'Install verified updates and restart Guinness on startup. Leave off to review updates first.'
               : 'Updates are unavailable in this local build.'}</p>
           </div>
           <div class="setting-control-cell">
@@ -1858,7 +1858,7 @@ function renderAppearanceSection(): string {
             <div class="setting-label-row">
               <span class="setting-label">Color Theme</span>
             </div>
-            <p class="setting-desc">Applies to Guinness Launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). The Bourbon color theme is the default.</p>
+            <p class="setting-desc">Applies to Guinness Launcher and the in-game overlays (F9 performance HUD, F10 menu, pipeline progress). The Bourbon color theme is the default.</p>
           </div>
           <div class="setting-control-cell">
             <div class="theme-presets-inline">${chips}</div>
@@ -2456,7 +2456,7 @@ function renderRuntimes(): string {
             </article>`
         })
         .join('')
-    : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digests…' : 'Configure whiskey.exe first to inspect runtimes.'}</div>`
+    : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digests…' : 'The engine next to the launcher is used for runtimes.'}</div>`
 
   return `
     <div class="runtimes-stack">
@@ -2470,7 +2470,7 @@ function renderRuntimes(): string {
             </span>
           </div>
           <div class="runtimes-dir">
-            <span class="runtimes-dir-text" title="${esc(root || 'Not configured')}">${esc(root || 'Configure whiskey.exe to set runtime directory')}</span>
+            <span class="runtimes-dir-text" title="${esc(root || 'Not configured')}">${esc(root || 'Runtimes sit next to the launcher')}</span>
             ${root ? `<button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="Copy runtime folder path" aria-label="Copy runtime folder path">${icons.copy}</button>` : ''}
           </div>
         </div>
@@ -3453,7 +3453,7 @@ function renderSaves(): string {
         <div class="runtimes-summary-top">
           <span class="card-title">Coming from LarpCity?</span>
         </div>
-        <div class="runtimes-dir"><span class="runtimes-dir-text">Bring your story saves over. Your current Whiskey saves are backed up first, never deleted.</span></div>
+        <div class="runtimes-dir"><span class="runtimes-dir-text">Story saves are copied once into this install. The originals stay where they are.</span></div>
       </div>
       <div class="runtimes-top-actions">
         <button type="button" class="btn sm" data-action="saves-browse">${icons.folder}<span>Pick folder</span></button>
@@ -3497,7 +3497,7 @@ function renderSetup(): string {
               <h2 class="runtime-title">Spotify Radio</h2>
               <span class="runtime-tag">Optional</span>
             </div>
-            <p class="runtime-detail">Explore Spotify, YouTube Music and local radio with alexguale0508’s third-party add-on. Requires separate installation. Compatibility with Whiskey is unverified.</p>
+            <p class="runtime-detail">Explore Spotify, YouTube Music and local radio with alexguale0508’s third-party add-on. Requires separate installation. Compatibility with this build is unverified.</p>
           </div>
           <div class="runtime-actions">
             <button type="button" class="btn sm" data-action="spotify-radio" title="Open LARP-SpotifyRadio v2.0.1 in your browser">View on GitHub ↗</button>
@@ -3759,10 +3759,10 @@ function drawUpdateUi(): void {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Checking…</span>`
     } else if (updateInfo?.updateAvailable) {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Update v${esc(updateInfo.latestVersion)}</span>`
-      railBtn.title = `Whiskey v${updateInfo.latestVersion} is available — click to install`
+      railBtn.title = `Guinness v${updateInfo.latestVersion} is available — click to install`
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Check updates</span>`
-      railBtn.title = `Whiskey v${version} — check for updates (GitHub)`
+      railBtn.title = `Guinness v${version} — check for updates (GitHub)`
     }
   }
 
@@ -3802,7 +3802,7 @@ function drawUpdateUi(): void {
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
-          <strong>Whiskey v${esc(updateInfo.latestVersion)} is available</strong>
+          <strong>Guinness v${esc(updateInfo.latestVersion)} is available</strong>
           <small>Installed v${esc(updateInfo.currentVersion)}${esc(sizeText)} · Verified with SHA-256 from ${esc(updateInfo.source ?? 'GitHub')}</small>
         </div>
         <div class="update-banner-actions">
@@ -3835,7 +3835,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
         await installUpdate()
       }
     } else if (manual) {
-      setNotice(`Whiskey v${info.currentVersion} is up to date.`)
+      setNotice(`Guinness v${info.currentVersion} is up to date.`)
     }
   } catch (error) {
     if (manual) setNotice(error, true)
@@ -3848,7 +3848,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
 async function installUpdate(): Promise<void> {
   if (updateInstalling) return
   if (isBusyProcess()) {
-    setNotice('Stop Whiskey before installing an update.', true)
+    setNotice('Stop Guinness before installing an update.', true)
     return
   }
   if (runtimeBusy) {
@@ -4354,7 +4354,7 @@ function mountShell(): void {
               <path d="M7 27H25" stroke="var(--bg)" stroke-width="1.5"/>
             </svg>
             <span class="wordmark-copy">
-              <span class="wordmark-name" data-tauri-drag-region>Guinness Launcher</span>
+              <span class="wordmark-name" data-tauri-drag-region>Guinness</span>
               <span class="wordmark-build" id="wordmark-build"></span>
             </span>
           </div>
@@ -4390,6 +4390,7 @@ function mountShell(): void {
             <div>
               <h1 class="page-title" id="topbar-title">Home</h1>
               <p class="page-meta" id="topbar-meta"></p>
+              <ul class="folder-list" id="folder-list"></ul>
             </div>
             <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch" disabled>
               ${icons.play}<span>Play</span>
@@ -4397,7 +4398,7 @@ function mountShell(): void {
           </header>
           <main class="canvas" id="canvas">
             <div class="canvas-inner">
-              <div class="update-banner" id="update-banner" role="region" aria-label="Whiskey update" hidden></div>
+              <div class="update-banner" id="update-banner" role="region" aria-label="Guinness update" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>
               <div id="pane" role="tabpanel"></div>
             </div>
@@ -4439,6 +4440,19 @@ async function main(): Promise<void> {
   config = boot.config
   const build = el('wordmark-build')
   if (build) build.textContent = boot.buildLabel
+  const folders = el('folder-list')
+  if (folders && boot.folders) {
+    const rows: [string, string][] = [
+      ['Engine', boot.folders.engine],
+      ['Saves', boot.folders.saves],
+      ['Settings', boot.folders.settings],
+      ['Cache', boot.folders.cache],
+      ['Logs', boot.folders.logs],
+    ]
+    folders.innerHTML = rows
+      .map(([name, path]) => `<li><span>${esc(name)}</span><code>${esc(path)}</code></li>`)
+      .join('')
+  }
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([

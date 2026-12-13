@@ -73,13 +73,13 @@ fn tune_allocator() {
 /// The build's identity (`build.rs` `build_id`), kept in the executable as
 /// `WHISKEY-BUILD-ID:<id>;` for the release script to check and logged at start.
 #[used]
-static BUILD_ID: &str = concat!("WHISKEY-BUILD-ID:", env!("WHISKEY_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("GUINNESS-BUILD-ID:", env!("WHISKEY_BUILD_ID"), ";");
 
 #[derive(Parser)]
 #[command(
-    name = "whiskey",
+    name = "guinness",
     version,
-    about = "Whiskey — Run an Xbox Series title natively on Windows"
+    about = "Guinness Launcher v0.1 — run an Xbox Series title on Windows"
 )]
 struct Cli {
     #[command(subcommand)]

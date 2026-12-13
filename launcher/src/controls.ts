@@ -19,10 +19,10 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'larpExe',
-    label: 'Whiskey Core (whiskey.exe)',
-    shortLabel: 'whiskey.exe',
+    label: 'Engine (guinness.exe)',
+    shortLabel: 'guinness.exe',
     ext: 'exe',
-    help: 'Path to whiskey.exe',
+    help: 'Always the guinness.exe next to the launcher',
   },
   {
     key: 'dataDir',

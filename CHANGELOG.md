@@ -1,6 +1,6 @@
-# Whiskey changelog
+# Guinness Launcher
 
-## 0.1.1
+## 0.1.0
 
 - Fixed flickering black squares on sunlit railings, docks and foliage by preserving the shadow flags for each tile.
 - Updated the engine to the VODKA v0.7.0 foundation while retaining Whiskey’s launcher and signed updates.

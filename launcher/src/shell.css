@@ -175,6 +175,29 @@ select:disabled {
   letter-spacing: 0;
 }
 
+.folder-list {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  font: 11px/1.35 system-ui, sans-serif;
+  color: var(--fg-muted);
+}
+
+.folder-list li {
+  display: flex;
+  gap: 8px;
+}
+
+.folder-list span {
+  width: 64px;
+  flex: none;
+}
+
+.folder-list code {
+  font: inherit;
+  word-break: break-all;
+}
+
 .rail-nav {
   gap: 3px;
 }

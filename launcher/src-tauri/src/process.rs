@@ -281,7 +281,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let paths = &config.paths;
     ensure!(
         !config::is_launcher_exe(&paths.larp_exe),
-        "Whiskey Executable is set to guinness-launcher.exe (the launcher itself). Select whiskey.exe in Settings -> Game & Paths."
+        "The engine path points at guinness-launcher.exe. guinness.exe next to the launcher is used instead."
     );
     let mut child = command(&paths.larp_exe);
     child.current_dir(root);
@@ -660,6 +660,13 @@ impl Runner {
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
             output.note(format!("engine: {}", config.paths.larp_exe.display()));
+            output.note(format!("data: {}", config.paths.data_dir.display()));
+            output.note(format!(
+                "saves: {}",
+                config.paths.data_dir.join("7952987A").join("saves").display()
+            ));
+            output.note(format!("cache: {}", config.paths.cache_dir.display()));
+            output.note(format!("logs: {}", logs.display()));
             let result = runner.run(first, &config, &root, &mut output);
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;

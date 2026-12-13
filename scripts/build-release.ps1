@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Builds and packages the portable Windows x64 release (whiskey.exe and guinness-launcher.exe).
+Builds and packages the portable Windows x64 release (guinness.exe and guinness-launcher.exe).
 .DESCRIPTION
 Both programs are built from the current checkout with a fresh build ID (commit + time) that is
 compiled into them (apps/larp/build.rs, launcher/src-tauri/build.rs). Before and after zipping,
@@ -59,10 +59,10 @@ function Find-Dxc {
     throw 'DXC could not be found. Install the Windows or Vulkan SDK, or set DXC to dxc.exe.'
 }
 
-# The build IDs (`WHISKEY-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;`) found in an executable's bytes.
+# The build IDs (`GUINNESS-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;`) found in an executable's bytes.
 function Get-BuildIds([byte[]]$Bytes) {
     $text = [Text.Encoding]::GetEncoding(28591).GetString($Bytes)
-    @([regex]::Matches($text, 'WHISKEY-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } |
+    @([regex]::Matches($text, 'GUINNESS-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } |
         Select-Object -Unique)
 }
 
@@ -131,7 +131,7 @@ if (-not $version -or @($versions.Values | Select-Object -Unique).Count -ne 1) {
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
 }
 
-$exe = Join-Path $TargetDir "$targetTriple\release\whiskey.exe"
+$exe = Join-Path $TargetDir "$targetTriple\release\guinness.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
 
 if ($SkipBuild) {
@@ -177,7 +177,7 @@ if ($SkipBuild) {
     $stripHome = "--remap-path-prefix=$HOME=build"
     $appFlags = @('-C','target-cpu=x86-64-v3',$stripHome) -join [char]31
 
-    # whiskey.exe: fat LTO and one codegen unit, as the published builds are.
+    # guinness.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
         DXC = $dxc
         RUSTFLAGS = $null
@@ -212,7 +212,7 @@ if ($SkipBuild) {
     } { cargo build --release --locked }
 }
 
-Assert-BuildId 'whiskey.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
+Assert-BuildId 'guinness.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
 Assert-BuildId 'guinness-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
@@ -257,7 +257,7 @@ if ($shadowOd.Length -lt 32 -or $shadowOd.LastWriteTimeUtc -lt (Get-Item (Join-P
     throw "Blackwell shadow shader is incomplete, stale or identical to the optimized shader."
 }
 
-$package = 'GuinnessLauncher-win64'
+$package = 'GuinnessLauncher-v0.1-win64'
 $zipName = "$package.zip"
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package
@@ -265,7 +265,7 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('whiskey.exe', 'guinness-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md', 'LEESMIJ.txt')
+$rootFiles = @('guinness.exe', 'guinness-launcher.exe', 'LICENSE', 'LEESMIJ.txt')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|opus-COPYING|libdeflate-COPYING)\.txt$'
@@ -275,8 +275,6 @@ $copies = [ordered]@{
     'licenses/opus-COPYING.txt' = 'third-party/opus-1.5.2/COPYING'
     'licenses/libdeflate-COPYING.txt' = 'third-party/libdeflate-1.27/COPYING'
     'LICENSE' = 'LICENSE'
-    'README.md' = 'README.md'
-    'CHANGELOG.md' = 'CHANGELOG.md'
     'LEESMIJ.txt' = 'LEESMIJ.txt'
     'scripts/get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
@@ -323,7 +321,7 @@ try {
     foreach ($folder in $subfolders.Keys) {
         New-Item -ItemType Directory -Path (Join-Path $payload $folder) | Out-Null
     }
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'whiskey.exe')
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'guinness.exe')
     Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'guinness-launcher.exe')
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
@@ -337,7 +335,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('whiskey.exe', 'guinness-launcher.exe') + @($copies.Keys) +
+    $entryNames = @('guinness.exe', 'guinness-launcher.exe') + @($copies.Keys) +
         @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" }) + @("shader-replace/nvidia-od/$shadowName")
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -356,7 +354,7 @@ try {
         foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
         $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
-        foreach ($name in @('whiskey.exe', 'guinness-launcher.exe')) {
+        foreach ($name in @('guinness.exe', 'guinness-launcher.exe')) {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
@@ -392,3 +390,10 @@ try {
 }
 
 Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version, build $buildId ($(@($shaderFiles).Count + 1) shader files)."
+
+$install = 'C:\Games\Guinness'
+New-Item -ItemType Directory -Force -Path $install | Out-Null
+& robocopy $release $install /E /NFL /NDL /NJH /NJS /nc /ns | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "Could not copy the build to $install (robocopy $LASTEXITCODE)." }
+$global:LASTEXITCODE = 0
+Write-Host "Installed to $install"

@@ -7,11 +7,13 @@ mod hardware;
 mod pcsetup;
 mod process;
 mod runtimes;
+mod saves;
 mod settings;
 mod updater;
 
 use std::{
-    fs,
+    fs::{self, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -38,6 +40,50 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct Folders {
+    engine: String,
+    data: String,
+    saves: String,
+    settings: String,
+    cache: String,
+    logs: String,
+}
+
+fn folders_of(base: &Path, config: &Config) -> Folders {
+    let data = &config.paths.data_dir;
+    Folders {
+        engine: config.paths.larp_exe.display().to_string(),
+        data: data.display().to_string(),
+        saves: data.join("7952987A").join("saves").display().to_string(),
+        settings: data.join("7952987A").join("settings.ini").display().to_string(),
+        cache: config.paths.cache_dir.display().to_string(),
+        logs: base.join("logs").display().to_string(),
+    }
+}
+
+fn write_startup_log(base: &Path, config: &Config, copied_from: Option<&Path>) {
+    let logs = base.join("logs");
+    if fs::create_dir_all(&logs).is_err() {
+        return;
+    }
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(logs.join("launcher.log")) else {
+        return;
+    };
+    let folders = folders_of(base, config);
+    let _ = writeln!(file, "{}", build_label::banner());
+    let _ = writeln!(file, "engine: {}", folders.engine);
+    let _ = writeln!(file, "data: {}", folders.data);
+    let _ = writeln!(file, "saves: {}", folders.saves);
+    let _ = writeln!(file, "settings: {}", folders.settings);
+    let _ = writeln!(file, "cache: {}", folders.cache);
+    let _ = writeln!(file, "logs: {}", folders.logs);
+    if let Some(from) = copied_from {
+        let _ = writeln!(file, "saves copied from: {}", from.display());
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Bootstrap {
     app_version: String,
     build_label: String,
@@ -47,6 +93,7 @@ struct Bootstrap {
     default_launch: LaunchOptions,
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
+    folders: Folders,
 }
 
 #[tauri::command]
@@ -55,6 +102,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
+    let folders = folders_of(&state.base, &config);
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
         build_label: build_label::banner(),
@@ -64,6 +112,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
         notice,
+        folders,
     }
 }
 
@@ -325,7 +374,7 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
 /// The build's identity (`build.rs`), kept in the executable as
 /// `WHISKEY-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
 #[used]
-static BUILD_ID: &str = concat!("WHISKEY-BUILD-ID:", env!("WHISKEY_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("GUINNESS-BUILD-ID:", env!("WHISKEY_BUILD_ID"), ";");
 
 fn main() {
     std::hint::black_box(BUILD_ID);
@@ -333,18 +382,17 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             updater::cleanup_old_launcher();
-            let user_data = Path::new("F:/UserData");
-            let portable = std::env::current_exe()
+            // Settings, logs and caches live next to this launcher, never in
+            // another app's folder.
+            let base = std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_owned))
-                .filter(|dir| dir.join("launcher-config.json").is_file());
-            let base = if let Some(dir) = portable {
-                dir
-            } else if user_data.is_dir() {
-                user_data.join("whiskey-launcher")
-            } else {
-                app.path().app_config_dir()?
-            };
+                .unwrap_or(app.path().app_config_dir()?);
+            let data = base.join("data");
+            fs::create_dir_all(&data)?;
+            let copied = saves::copy_once(&data).ok().flatten();
+            let config = Config::load(&base).unwrap_or_else(|_| Config::initial(&base));
+            write_startup_log(&base, &config, copied.as_deref());
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {

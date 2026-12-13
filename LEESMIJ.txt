@@ -1,31 +1,29 @@
-Guinness Launcher
-===================
+Guinness Launcher v0.1
+======================
 
-Dit is een eigen build van Whiskey (GPL-3.0), gebaseerd op VODKA.
-Credits: Skuza en VODKA voor de basis, en Whiskey / frizzynero.
+Een eigen build. De basis komt van Whiskey en VODKA (GPL-3.0).
+Die credits blijven: Skuza en VODKA, en Whiskey / frizzynero.
 
 Uitpakken
 ---------
-Pak deze zip uit in een eigen map, niet in de game-map.
-Laat alle bestanden bij elkaar: guinness-launcher.exe, whiskey.exe,
-de shader-map en LICENSE.
+Pak de zip uit, of gebruik de map C:\Games\Guinness.
+Laat guinness-launcher.exe, guinness.exe, de shader-map en LICENSE bij elkaar.
 
 Starten
 -------
-Start guinness-launcher.exe (niet whiskey.exe).
-Wijs de game-map aan. De launcher haalt de grafische runtimes
-(Direct3D 12, DLSS, Streamline) de eerste keer zelf op.
+Start guinness-launcher.exe. Die start altijd de guinness.exe ernaast.
+Wijs de game-map aan. Runtimes worden de eerste keer zelf opgehaald.
 
-Saves
------
-Je bestaande saves en settings blijven waar ze zijn.
-Er wordt niets verplaatst. De launcher gebruikt nog steeds:
-- instellingen: de map data\7952987A\settings.ini naast de launcher
-  (of de map die je al had ingesteld)
-- game-saves: data\<titel-id>\saves, naast diezelfde data-map
-De Tauri-appnaam is niet veranderd (app.whiskey.launcher).
+Mappen
+------
+Alles van deze build staat los van andere installs:
+- C:\Games\Guinness\logs
+- C:\Games\Guinness\data          (saves en settings)
+- C:\Games\Guinness\cache         (shaders en pipelines)
+
+Je oude saves worden één keer gekopieerd, niet verplaatst.
 
 In de game
 ----------
-F9 toont "Guinness build" met de commit en de datum.
-F10 is het beeldmenu, daar zit ook frame generation (2x, 3x, 4x, 6x).
+F9 toont Guinness v0.1 met de commit en de datum.
+F10 is het beeldmenu.
