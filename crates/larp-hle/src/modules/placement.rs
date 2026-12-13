@@ -731,20 +731,53 @@ fn title_priority_max() -> Option<i32> {
     })
 }
 
+/// A floor for title thread priorities (`LARP_TITLE_PRIORITY_MIN`).
+/// Unset keeps them at least normal (0), so idle title workers do not sit
+/// under the driver. `0` or `off` leaves the title's own priority.
+fn title_priority_min() -> Option<i32> {
+    static MIN: OnceLock<Option<i32>> = OnceLock::new();
+    *MIN.get_or_init(|| match std::env::var("LARP_TITLE_PRIORITY_MIN") {
+        Ok(raw) if raw.trim() == "0" || raw.trim().eq_ignore_ascii_case("off") => {
+            tracing::info!("title thread priority floor off (LARP_TITLE_PRIORITY_MIN=0)");
+            None
+        }
+        Ok(raw) => raw.trim().parse::<i32>().ok().map(|v| {
+            let v = v.clamp(-2, 2);
+            tracing::info!(min_priority = v, "title thread priority floor");
+            v
+        }),
+        Err(_) => Some(0),
+    })
+}
+
+/// Applies the priority cap, then the floor. Real-time audio (`>= 15`) is never moved.
+fn clamp_title_priority(priority: i32, max: Option<i32>, min: Option<i32>) -> i32 {
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    if priority >= THREAD_PRIORITY_TIME_CRITICAL {
+        return priority;
+    }
+    let mut priority = priority;
+    if let Some(min_p) = min
+        && priority < min_p
+    {
+        priority = min_p;
+    }
+    if let Some(max_p) = max
+        && priority > max_p
+    {
+        priority = max_p;
+    }
+    priority
+}
+
 /// Clamps non-realtime title `SetThreadPriority` requests to [`title_priority_max`]
 /// so high-priority Xbox worker threads cannot starve D3D12/submit threads on 6C/12T,
 /// while ALWAYS preserving `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so the title's
 /// real-time audio mixer never drops below audio priority (fixes v0.5.0 audio crackle).
+/// Priorities below [`title_priority_min`] are lifted so idle title workers do not
+/// fall under the driver.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
-    let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
-        priority
-    } else {
-        match title_priority_max() {
-            Some(max_p) if priority > max_p => max_p,
-            _ => priority,
-        }
-    };
+    let clamped = clamp_title_priority(priority, title_priority_max(), title_priority_min());
     host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped)
 }
 
@@ -878,5 +911,13 @@ mod tests {
         assert!(super::disable_ecoqos_enabled_from(Some("1")));
         assert!(!super::disable_ecoqos_enabled_from(Some("0")));
         assert!(!super::disable_ecoqos_enabled_from(Some("off")));
+    }
+
+    #[test]
+    fn priority_floor_lifts_idle_threads_and_leaves_audio_alone() {
+        assert_eq!(super::clamp_title_priority(-2, None, Some(0)), 0);
+        assert_eq!(super::clamp_title_priority(2, Some(1), Some(0)), 1);
+        assert_eq!(super::clamp_title_priority(15, Some(1), Some(0)), 15);
+        assert_eq!(super::clamp_title_priority(-1, None, None), -1);
     }
 }

@@ -506,12 +506,27 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 // placement and explicit worker overrides alone. Two workers on a 6C/12T
 // host kept the camera transition smooth even on the initial cache miss.
 fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
+    let cap = if parallelism > 12 { dstorage_extra_cap() } else { usize::MAX };
+    streaming_workers_capped(base, parallelism, ecores, cap)
+}
+
+fn streaming_workers_capped(base: usize, parallelism: usize, ecores: usize, cap: usize) -> usize {
     if ecores >= 4 {
         base.min(ecores)
     } else if parallelism <= 12 {
         base.min(2)
     } else {
-        base
+        base.min(cap)
+    }
+}
+
+/// Extra DirectStorage workers on a large CPU (`LARP_DSTORAGE_CAP`).
+/// Unset keeps 8. `0` or `off` is the old uncapped count.
+fn dstorage_extra_cap() -> usize {
+    match std::env::var("LARP_DSTORAGE_CAP") {
+        Ok(raw) if raw.trim() == "0" || raw.trim().eq_ignore_ascii_case("off") => usize::MAX,
+        Ok(raw) => raw.trim().parse::<usize>().unwrap_or(8).clamp(1, 32),
+        Err(_) => 8,
     }
 }
 
@@ -1951,5 +1966,13 @@ mod queue_tests {
         assert_eq!(&out, b"ello");
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_large_cpu_keeps_eight_directstorage_workers() {
+        assert_eq!(streaming_workers_capped(16, 24, 0, 8), 8);
+        assert_eq!(streaming_workers_capped(16, 24, 0, usize::MAX), 16);
+        assert_eq!(streaming_workers_capped(16, 8, 0, 8), 2);
+        assert_eq!(streaming_workers_capped(6, 24, 8, 8), 6);
     }
 }
