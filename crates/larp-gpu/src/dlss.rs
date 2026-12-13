@@ -1468,15 +1468,18 @@ fn ensure_feature(
     if slot.refused == Some(request) {
         return (None, false);
     }
+    // Drop the slot's previous feature before NGX allocates the next one,
+    // so both are not resident at once. Drop takes the NGX lock; the slot
+    // lock is already held, which is the same order as creation.
+    let old = slot.feature.take();
+    drop(old);
     let feature = {
         let _held = lock();
         make_feature(ngx, ctx, raw, request).map(Arc::new)
     };
     slot.refused = feature.is_none().then_some(request);
-    let old = std::mem::replace(&mut slot.feature, feature.clone());
-    // Dropping the last share calls NGX and takes its lock.
+    slot.feature = feature.clone();
     drop(slot);
-    drop(old);
     (feature, true)
 }
 
@@ -1505,7 +1508,16 @@ fn standby_request(rr: FeatureRequest, resident: bool, refused: Option<FeatureRe
 }
 
 fn prewarm_room(budget: u64, used: u64) -> bool {
-    budget >= 10 << 30 && budget.saturating_sub(used) >= 2 << 30
+    if budget < 10 << 30 || budget.saturating_sub(used) < 2 << 30 {
+        return false;
+    }
+    // With a streaming margin, do not prewarm once that headroom is gone.
+    // `LARP_STREAM_PRESSURE_MARGIN_PCT=0` keeps the 2 GB check alone.
+    if crate::cardmem::pressure_margin_pct() == 0 {
+        return true;
+    }
+    let figures = crate::cardmem::Figures { budget, system: budget, used };
+    used < figures.target()
 }
 
 // Only the feature changes on success. A prior refusal belongs to the

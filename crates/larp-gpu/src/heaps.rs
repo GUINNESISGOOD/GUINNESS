@@ -64,7 +64,9 @@ const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 /// Let buffers made every frame keep reusing the spare under pressure.
-const SPARE_IDLE_MS: u64 = 5_000;
+/// Two seconds: the sweep only releases a heap while the card is already
+/// near its target, and a 16 GB card should not keep an empty heap longer.
+const SPARE_IDLE_MS: u64 = 2_000;
 
 /// A heap's size for [`Kind::CardTilesFixed`]. Port of the standalone
 /// fixed-heap sizing of LarpCity PR #5692 (commit `15e0c686`), without the
@@ -524,11 +526,16 @@ pub(crate) fn trim_idle_card_spare() {
     let now = crate::host::now_ms();
     let released = {
         let mut pools = pools();
-        pools[Kind::Card as usize].heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
-            .and_then(Option::take)
+        [Kind::Card, Kind::CardTilesFixed].map(|kind| {
+            let heap = pools[kind as usize].heaps.iter_mut()
+                .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+                .and_then(Option::take);
+            (kind, heap)
+        })
     };
-    release(Kind::Card, released);
+    for (kind, heap) in released {
+        release(kind, heap);
+    }
 }
 
 #[cfg(test)]

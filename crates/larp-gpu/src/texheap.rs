@@ -112,7 +112,8 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
             BLOCK_COMPACT
         }
-        Some(f) if f.budget > 12 << 30 => BLOCK_STREAMING,
+        // Over 12 GiB used to take 128 MiB blocks. An empty one then held
+        // too much slack on a 16 GB card, so those stay on 64 MiB too.
         _ => BLOCK,
     }
 }
@@ -501,8 +502,8 @@ mod tests {
         assert_eq!(select_block_size(None, card(10 * GIB - 1, 0)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK);
         assert_eq!(select_block_size(None, card(12 * GIB, 0)), BLOCK);
-        assert_eq!(select_block_size(None, card(12 * GIB + 1, 0)), BLOCK_STREAMING);
-        for (budget, expected) in [(11 * GIB, BLOCK), (16 * GIB, BLOCK_STREAMING)] {
+        assert_eq!(select_block_size(None, card(12 * GIB + 1, 0)), BLOCK);
+        for (budget, expected) in [(11 * GIB, BLOCK), (16 * GIB, BLOCK)] {
             let used = card(budget, 0).unwrap().target() - 4 * GIB;
             assert_eq!(select_block_size(None, card(budget, used)), expected);
             assert_eq!(select_block_size(None, card(budget, used + 1)), BLOCK_COMPACT);
@@ -534,6 +535,6 @@ mod tests {
         assert_eq!(select_block_size(Some("128"), None), BLOCK_STREAMING);
         assert_eq!(select_block_size(Some("auto"), None), BLOCK);
         assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
-        assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
+        assert_eq!(select_block_size(Some("257"), roomy), BLOCK);
     }
 }

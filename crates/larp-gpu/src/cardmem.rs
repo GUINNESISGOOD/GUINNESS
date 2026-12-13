@@ -119,11 +119,12 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a thirty-second
-    /// of it, at least [`MARGIN_LEAST`].
-    /// (LarpCity PR #5691.)
+    /// What the layer aims to stay under: the budget less [`margin_bytes`].
+    /// Unset, that is 12% (about 88% of the budget stays in use). `LARP_STREAM_PRESSURE_MARGIN_PCT=0`
+    /// keeps the old thirty-second, at least [`MARGIN_LEAST`].
+    /// (LarpCity PR #5691, plus the Absinth headroom.)
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+        self.budget.saturating_sub(margin_bytes(self.budget, pressure_margin_pct()))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -141,6 +142,35 @@ impl Figures {
 /// room.)
 /// (LarpCity PR #5691.)
 const MARGIN_LEAST: u64 = 160 << 20;
+/// Headroom kept under the budget when `LARP_STREAM_PRESSURE_MARGIN_PCT` is unset.
+const DEFAULT_MARGIN_PCT: u32 = 12;
+
+/// Percent of the budget kept free. `0` is the old thirty-second. Anything
+/// unreadable stays at [`DEFAULT_MARGIN_PCT`]. Capped at 50 so a bad value
+/// cannot push the target to nothing.
+pub(crate) fn pressure_margin_pct() -> u32 {
+    static PCT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        let pct = match std::env::var("LARP_STREAM_PRESSURE_MARGIN_PCT") {
+            Ok(v) => v.trim().parse::<u32>().map(|n| n.min(50)).unwrap_or(DEFAULT_MARGIN_PCT),
+            Err(_) => DEFAULT_MARGIN_PCT,
+        };
+        tracing::info!(
+            "card memory: streaming headroom {pct}% of the budget (0 keeps a thirty-second)"
+        );
+        pct
+    })
+}
+
+/// Bytes kept between the budget and [`Figures::target`].
+fn margin_bytes(budget: u64, pct: u32) -> u64 {
+    let margin = if pct == 0 {
+        budget / 32
+    } else {
+        budget.saturating_mul(u64::from(pct)) / 100
+    };
+    margin.max(MARGIN_LEAST)
+}
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -816,14 +846,17 @@ mod tests {
     }
 
     #[test]
-    fn a_small_cards_target_leaves_a_thirty_second_of_its_budget() {
+    fn a_small_cards_target_leaves_headroom() {
         let f = |budget: u64| Figures { budget, system: budget, used: 0 };
-        // A 6 GB laptop's budget: 5226 MB, the target 163 MB under it.
-        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 32 - 1);
-        // A small budget keeps the least margin.
-        assert_eq!(f(4096 << 20).target(), (4096 - 160) << 20);
-        // A large one a thirty-second.
-        assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
+        // `0` is the old thirty-second, whatever this process's default is.
+        assert_eq!(margin_bytes(5226 << 20, 0) >> 20, 163);
+        assert_eq!(((5226 << 20) - margin_bytes(5226 << 20, 0)) >> 20, 5226 - 5226 / 32 - 1);
+        assert_eq!(margin_bytes(4096 << 20, 0), 160 << 20);
+        assert_eq!(margin_bytes(16 << 30, 0), 512 << 20);
+        // The default keeps 12% free, so a 16 GB budget aims at about 88%.
+        assert_eq!(margin_bytes(16 << 30, 12), (16 << 30) * 12 / 100);
+        let pct = pressure_margin_pct();
+        assert_eq!(f(16 << 30).target(), (16 << 30) - margin_bytes(16 << 30, pct));
     }
 
     #[test]
