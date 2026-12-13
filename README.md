@@ -4,7 +4,7 @@
 Created by [@frizzynero on X](https://x.com/frizzynero)  
 Credit goes to Skuza and Vodka for the foundation.
 
-Whiskey is a Windows compatibility layer for the Xbox Series platform. The Bourbon launcher lets you choose a game folder, install runtimes, prepare shaders, edit controls and manage graphics settings. Whiskey 0.1.1 uses the [VODKA v0.7.0 engine](https://github.com/skuza-oss/vodka/releases/tag/v0.7.0).
+Whiskey is a Windows compatibility layer for the Xbox Series platform. Guinness Launcher lets you choose a game folder, install runtimes, prepare shaders, edit controls and manage graphics settings. Whiskey 0.1.1 uses the [VODKA v0.7.0 engine](https://github.com/skuza-oss/vodka/releases/tag/v0.7.0).
 
 **Bring your own legally obtained game files.** This independent project includes no game installation, saves, shader cache or proprietary runtime downloads. It has no affiliation with the publisher or platform holder.
 
@@ -35,7 +35,7 @@ These measurements are from the earlier v0.1.0 renderer with a warm cache. Hardw
 
 1. Download **whiskey-win64.zip** and **SHA256SUMS.txt** from the same release. Compare the ZIP's SHA-256 with the matching entry before extraction.
 2. Extract everything into a writable folder outside your game installation. Keep both executables, the shader folder and the support files together.
-3. Open **whiskey-launcher.exe**. Select your game folder in **Settings → Game & Paths**. Check the data and cache locations before playing. Back up an existing profile before switching builds.
+3. Open **guinness-launcher.exe**. Select your game folder in **Settings → Game & Paths**. Check the data and cache locations before playing. Back up an existing profile before switching builds.
 4. Install Direct3D 12 Agility and SDL3 through the runtime manager. Leave free space for the shader and pipeline caches. Initial preparation can take several minutes. If the cache drive fills up, exit and free space before trying again.
 5. Choose a console preset and resolution, then select **Play**. Use **F9** for performance and **F10** for the in-game menu.
 
@@ -48,7 +48,7 @@ Use Windows 10 or 11 x64, a CPU with x86-64-v3 support, Microsoft Edge WebView2 
 
 ## Updates
 
-Whiskey checks [GitHub Releases](https://github.com/nerofrizzy/Whiskey/releases) at startup. Choose **Update & Restart** when prompted or enable **Automatic updates** under **Settings → Game & Paths** to install while idle. The launcher verifies the publisher signature on the versioned manifest and the SHA-256 of the downloaded ZIP. Windows executables are not Authenticode signed. Keep both executables together.
+This build does not check GitHub for updates, so a newer Whiskey release cannot overwrite it. Updates stay off unless the launcher is built with `WHISKEY_UPDATE_REPO` set. Keep **guinness-launcher.exe** and **whiskey.exe** together.
 
 If reporting a problem, include the scene, camera movement, GPU, driver, settings and whether the shader cache was warm. Remove local paths and personal information from logs.
 

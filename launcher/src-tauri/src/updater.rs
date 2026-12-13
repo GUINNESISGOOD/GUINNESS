@@ -417,7 +417,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let second = iter.next();
     match (first, second) {
         (
-            "whiskey.exe" | "whiskey-launcher.exe" | "LICENSE" | "README.md"
+            "whiskey.exe" | "guinness-launcher.exe" | "whiskey-launcher.exe" | "LICENSE" | "README.md"
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
@@ -529,7 +529,7 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
         );
         remaining = remaining.checked_sub(bytes.len() as u64)
             .context("Whiskey archive exceeds the unpacked size limit")?;
-        if rel == Path::new("whiskey-launcher.exe") {
+        if rel == Path::new("guinness-launcher.exe") || rel == Path::new("whiskey-launcher.exe") {
             ensure!(launcher_bytes.is_none(), "Duplicate Whiskey launcher");
             launcher_bytes = Some(bytes);
         } else {
@@ -590,10 +590,11 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let install_dir = current_exe.parent().context("Missing Whiskey install directory")?;
     let local_core = install_dir.join("whiskey.exe");
-    ensure!(current_exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("whiskey-launcher.exe"))
-        && local_core.is_file()
+    ensure!(current_exe.file_name().is_some_and(|n| {
+        n.eq_ignore_ascii_case("guinness-launcher.exe") || n.eq_ignore_ascii_case("whiskey-launcher.exe")
+    }) && local_core.is_file()
         && (core_exe.as_os_str().is_empty() || core_exe.canonicalize()? == local_core.canonicalize()?),
-        "Keep whiskey-launcher.exe beside whiskey.exe and select that copy before updating.");
+        "Keep guinness-launcher.exe beside whiskey.exe and select that copy before updating.");
 
     let client = http_client(Duration::from_secs(300))?;
     let temp = download_verified_zip(app, &client, &info, install_dir)?;

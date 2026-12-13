@@ -343,7 +343,8 @@ pub fn is_launcher_exe(path: &Path) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| {
-            n.eq_ignore_ascii_case("whiskey-launcher.exe")
+            n.eq_ignore_ascii_case("guinness-launcher.exe")
+                || n.eq_ignore_ascii_case("whiskey-launcher.exe")
                 || n.eq_ignore_ascii_case("larp-launcher.exe")
                 || n.eq_ignore_ascii_case("vodka-launcher.exe")
         });
@@ -374,7 +375,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
             );
             ensure!(
                 !is_launcher_exe(path),
-                "That is the launcher itself (whiskey-launcher.exe). Select whiskey.exe instead."
+                "That is the launcher itself (guinness-launcher.exe). Select whiskey.exe instead."
             );
         }
         "dataDir" => {

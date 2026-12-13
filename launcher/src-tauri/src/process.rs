@@ -281,7 +281,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let paths = &config.paths;
     ensure!(
         !config::is_launcher_exe(&paths.larp_exe),
-        "Whiskey Executable is set to whiskey-launcher.exe (the launcher itself). Select whiskey.exe in Settings -> Game & Paths."
+        "Whiskey Executable is set to guinness-launcher.exe (the launcher itself). Select whiskey.exe in Settings -> Game & Paths."
     );
     let mut child = command(&paths.larp_exe);
     child.current_dir(root);

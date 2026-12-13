@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Builds and packages the portable Windows x64 release (whiskey.exe and whiskey-launcher.exe).
+Builds and packages the portable Windows x64 release (whiskey.exe and guinness-launcher.exe).
 .DESCRIPTION
 Both programs are built from the current checkout with a fresh build ID (commit + time) that is
 compiled into them (apps/larp/build.rs, launcher/src-tauri/build.rs). Before and after zipping,
@@ -189,19 +189,17 @@ if ($SkipBuild) {
         WHISKEY_BUILD_ID = $buildId
     } { cargo build --release --locked -p larp --target $targetTriple }
 
-    # Only use this fork's origin. A local checkout without a feed stays offline.
+    # Updates stay off unless WHISKEY_UPDATE_REPO is set explicitly.
+    # An empty value does not fall back to nerofrizzy/Whiskey or git origin.
     $updateRepo = $env:WHISKEY_UPDATE_REPO
-    if (-not $updateRepo) { $updateRepo = $env:GITHUB_REPOSITORY }
-    if (-not $updateRepo -and ((& git -C $repo remote) -contains 'origin')) {
-        $origin = & git -C $repo remote get-url origin
-        if ($origin -match '^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?/?$') {
-            $updateRepo = $Matches[1]
-        }
+    if (-not $updateRepo) { $updateRepo = "" }
+    if ($updateRepo) {
+        Write-Host "Launcher update feed is $updateRepo"
+    } else {
+        Write-Host "Launcher updates are off (no WHISKEY_UPDATE_REPO)"
     }
-    if (-not $updateRepo) { $updateRepo = "nerofrizzy/Whiskey" }
-    Write-Host "Whiskey release feed is $updateRepo"
 
-    # whiskey-launcher.exe: the web UI, then the Tauri program that embeds it.
+    # guinness-launcher.exe: the web UI, then the Tauri program that embeds it.
     Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
     Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs build }
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
@@ -215,7 +213,7 @@ if ($SkipBuild) {
 }
 
 Assert-BuildId 'whiskey.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
-Assert-BuildId 'whiskey-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+Assert-BuildId 'guinness-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
@@ -267,7 +265,7 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('whiskey.exe', 'whiskey-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('whiskey.exe', 'guinness-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|opus-COPYING|libdeflate-COPYING)\.txt$'
@@ -325,7 +323,7 @@ try {
         New-Item -ItemType Directory -Path (Join-Path $payload $folder) | Out-Null
     }
     Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'whiskey.exe')
-    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'whiskey-launcher.exe')
+    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'guinness-launcher.exe')
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
@@ -338,7 +336,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('whiskey.exe', 'whiskey-launcher.exe') + @($copies.Keys) +
+    $entryNames = @('whiskey.exe', 'guinness-launcher.exe') + @($copies.Keys) +
         @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" }) + @("shader-replace/nvidia-od/$shadowName")
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -357,7 +355,7 @@ try {
         foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
         $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
-        foreach ($name in @('whiskey.exe', 'whiskey-launcher.exe')) {
+        foreach ($name in @('whiskey.exe', 'guinness-launcher.exe')) {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }

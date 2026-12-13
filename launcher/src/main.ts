@@ -654,7 +654,7 @@ function getPageTitleHtml(): string {
   if (tab !== 'Play') return esc(tab)
   if (process?.active && process.kind === 'play') return 'Playing <b>GTA VI</b>'
   if (process?.active && process.kind === 'shaders') return 'Preparing <b>shaders</b>'
-  if (!ready) return 'Set up <b>Whiskey</b>'
+  if (!ready) return "Set up <b>Guinness Launcher</b>"
   return 'Grand Theft Auto <b>VI</b>'
 }
 
@@ -663,7 +663,7 @@ function getTopbarSubtitle(): string {
     case 'Play':
       return ready
         ? 'Changes save automatically and apply on your next launch.'
-        : 'Two steps: point Whiskey at the game and at whiskey.exe. Everything else is set up for you.'
+        : "Two steps: point Guinness Launcher at the game and at whiskey.exe. Everything else is set up for you."
     case 'Setup':
       return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
     case 'Settings':
@@ -1858,7 +1858,7 @@ function renderAppearanceSection(): string {
             <div class="setting-label-row">
               <span class="setting-label">Color Theme</span>
             </div>
-            <p class="setting-desc">Applies to the Whiskey launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Bourbon is the default.</p>
+            <p class="setting-desc">Applies to Guinness Launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). The Bourbon color theme is the default.</p>
           </div>
           <div class="setting-control-cell">
             <div class="theme-presets-inline">${chips}</div>
@@ -4346,14 +4346,14 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="Launcher navigation">
-          <div class="wordmark" data-tauri-drag-region aria-label="Whiskey">
+          <div class="wordmark" data-tauri-drag-region aria-label="Guinness Launcher">
             <svg class="rocks" viewBox="0 0 32 34" aria-hidden="true">
               <path d="M3 14.5Q10 11 17 14T29 14L27 29H5Z" fill="var(--accent)"/>
               <path d="M2 4H30L27.5 29Q27 31 25 31H7Q5 31 4.5 29Z" fill="none" stroke="currentColor" stroke-width="2"/>
               <rect x="9" y="10" width="11" height="11" rx="2" transform="rotate(-22 14 15)" fill="currentColor" fill-opacity=".65"/>
               <path d="M7 27H25" stroke="var(--bg)" stroke-width="1.5"/>
             </svg>
-            <span class="wordmark-name" data-tauri-drag-region>Whiskey</span>
+            <span class="wordmark-name" data-tauri-drag-region>Guinness Launcher</span>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="Primary views">
             ${TABS.map(

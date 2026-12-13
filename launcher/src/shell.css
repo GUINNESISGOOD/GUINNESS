@@ -158,8 +158,9 @@ select:disabled {
 }
 
 .wordmark-name {
-  font: bold 30px/1 Georgia, "Times New Roman", serif;
-  letter-spacing: -0.045em;
+  font: bold 17px/1.15 Georgia, "Times New Roman", serif;
+  letter-spacing: -0.03em;
+  min-width: 0;
 }
 
 .rail-nav {

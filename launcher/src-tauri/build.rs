@@ -44,12 +44,9 @@ fn main() {
     let id = env::var("WHISKEY_BUILD_ID").ok().filter(|v| !v.is_empty());
     println!("cargo:rustc-env=WHISKEY_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
     println!("cargo:rerun-if-env-changed=WHISKEY_UPDATE_REPO");
-    println!("cargo:rerun-if-env-changed=GITHUB_REPOSITORY");
-    let repo = ["WHISKEY_UPDATE_REPO", "GITHUB_REPOSITORY"]
-        .into_iter()
-        .filter_map(|key| env::var(key).ok())
-        .find(|v| !v.is_empty())
-        .unwrap_or_else(|| "nerofrizzy/Whiskey".to_owned());
+    // Empty unless WHISKEY_UPDATE_REPO is set, so a local build does not
+    // check nerofrizzy/Whiskey and overwrite this fork.
+    let repo = env::var("WHISKEY_UPDATE_REPO").unwrap_or_default();
     if !repo.is_empty() {
         let (owner, project) = repo.split_once('/').expect("Expected GitHub owner/repo");
         for part in [owner, project] {
