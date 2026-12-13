@@ -2262,11 +2262,10 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     (logical * 3 / 4).clamp(2, 24).min(memory_cap(ram_gib)).max(2)
 }
 
-/// Startup menu-hold burst worker count: up to 100% of logical processors
-/// (capped at 24 and by RAM) while the title waits at its menu; extra workers
-/// past `steady` exit once the hold ends (`larpcity/larp`).
-fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+/// Menu and loading screens use every logical processor. Gameplay keeps the
+/// smaller steady count, and those threads run below normal priority.
+fn hold_workers_for(logical: usize, _ram_gib: Option<u64>) -> usize {
+    logical.clamp(1, 64)
 }
 
 // AMD's driver compiler can crash with more than eight jobs in flight
@@ -2318,7 +2317,12 @@ fn worker_count() -> (usize, usize) {
     };
     let limits = worker_limits(logical, ram_gib, asked, larp_shader::emit::host_is_amd());
     let avail_phys = memory_status().map(|m| m.ull_avail_phys);
-    let (steady, while_held) = if asked.is_some() { limits } else { fit_to_free_ram(limits, avail_phys) };
+    let (steady, while_held) = if asked.is_some() {
+        limits
+    } else {
+        let (steady, _) = fit_to_free_ram((limits.0, limits.0), avail_phys);
+        (steady, limits.1.max(steady))
+    };
     let workers = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok())
         .map_or(steady, |n| n.clamp(1, while_held.max(1)));
@@ -3212,16 +3216,14 @@ mod tests {
     fn worker_counts_scale_with_cpu_and_ram() {
         // 16 GB PCs cap at 4 workers even on high-core CPUs.
         assert_eq!(default_workers_for(16, Some(15)), 4);
-        assert_eq!(hold_workers_for(16, Some(15)), 4);
-        // 32 GB, 12-thread PC: capped at 8 workers (both steady and hold) to avoid RAM exhaustion (#239).
+        assert_eq!(hold_workers_for(16, Some(15)), 16);
+        // 32 GB, 12-thread PC: steady stays capped, the menu uses every thread.
         assert_eq!(default_workers_for(12, Some(31)), 8);
-        assert_eq!(hold_workers_for(12, Some(31)), 8);
-        // 64 GB, 16-thread PC: 12 steady, 16 during startup menu hold.
+        assert_eq!(hold_workers_for(12, Some(31)), 12);
         assert_eq!(default_workers_for(16, Some(63)), 12);
         assert_eq!(hold_workers_for(16, Some(63)), 16);
-        // 128 GB, 32-thread PC: 24 steady and 24 hold.
         assert_eq!(default_workers_for(32, Some(127)), 24);
-        assert_eq!(hold_workers_for(32, Some(127)), 24);
+        assert_eq!(hold_workers_for(32, Some(127)), 32);
         // Burst workers only exit once menu hold ends.
         assert!(!leaves(15, 12, true));
         assert!(leaves(15, 12, false));
