@@ -33,6 +33,8 @@ SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
+    uint src_w;
+    uint src_h;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -50,7 +52,15 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    float2 uv = c.uv;
+    // Keep the edge sample on a texel center. A sample past the last texel
+    // blends with the clamp border and flickers along the bottom row.
+    // Interior pixels already land on texel centers and stay put.
+    if (src_w > 1u && src_h > 1u) {
+        float2 inset = 0.5 / float2(src_w, src_h);
+        uv = clamp(uv, inset, 1.0 - inset);
+    }
+    float4 col = plane.Sample(stretch, uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
@@ -126,7 +136,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 2,
+                        Num32BitValues: 4,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -282,7 +292,8 @@ pub(crate) fn record(
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
         let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
-        let constants = [crate::hdr::paper_white().to_bits(), flags];
+        let src = plane.GetDesc();
+        let constants = [crate::hdr::paper_white().to_bits(), flags, src.Width as u32, src.Height];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -298,4 +309,15 @@ pub(crate) fn record(
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SOURCE;
+
+    #[test]
+    fn plane_shader_compiles() {
+        crate::host::compile(SOURCE, windows::core::s!("corner"), windows::core::s!("vs_5_1")).unwrap();
+        crate::host::compile(SOURCE, windows::core::s!("texel"), windows::core::s!("ps_5_1")).unwrap();
+    }
 }

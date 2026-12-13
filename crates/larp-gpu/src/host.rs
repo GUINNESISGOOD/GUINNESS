@@ -17770,11 +17770,16 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
             fit_aspect(mw, mh, sw, sh)
         };
         let letterboxed = fit_w < mw || fit_h < mh;
-        let borderless_h = if !letterboxed && short {
+        let mut borderless_h = if !letterboxed && short {
             fit_h.saturating_sub(1)
         } else {
             fit_h
         };
+        // A one-pixel gap between the window and the back buffer flickers
+        // the bottom row. Match the buffer when they are only that far apart.
+        if sh != 0 && borderless_h > 0 && (borderless_h as u32).abs_diff(sh) == 1 {
+            borderless_h = sh as i32;
+        }
         // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
         // or when letterboxed smaller than the monitor over a full-screen black backdrop,
         // Windows Shell leaves the taskbar on top unless promoted to HWND_TOPMOST while active
