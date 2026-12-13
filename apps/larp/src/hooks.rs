@@ -2146,6 +2146,101 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Frames a one-step coarser band is ignored, so a door texture on the
+/// threshold does not swap every frame. `LARP_DOOR_BAND_HOLD=0` skips the hook.
+const BAND_HOLD_FRAMES: u8 = 8;
+
+fn door_band_hold_enabled() -> bool {
+    match std::env::var("LARP_DOOR_BAND_HOLD").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false") => false,
+        _ => true,
+    }
+}
+
+/// Keep the finer band when the title asks for exactly one step coarser,
+/// unless VRAM pressure is already high (`level` 2 or more).
+fn keep_finer_band(current: u32, asked: u32, pressure: u32, held: u8) -> bool {
+    pressure < 2 && current <= 3 && asked < current && current - asked == 1 && held < BAND_HOLD_FRAMES
+}
+
+static SET_BAND: AtomicUsize = AtomicUsize::new(0);
+static BAND_HOLDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, u8>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn hold_frames(owner: usize) -> u8 {
+    let mut holds = BAND_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    if holds.len() > 2048 {
+        holds.clear();
+    }
+    let n = holds.entry(owner).or_insert(0);
+    *n = n.saturating_add(1);
+    *n
+}
+
+fn forget_hold(owner: usize) {
+    if let Ok(mut holds) = BAND_HOLDS.try_lock() {
+        holds.remove(&owner);
+    }
+}
+
+/// In place of `tex_stream_owner_set_band(owner, band)`: the title's own
+/// call, except a one-step drop is held for [`BAND_HOLD_FRAMES`] calls while
+/// the card still has room. The band lives in byte +13, bits 4-6 (3 finest).
+extern "system" fn owner_set_band(owner: usize, band: u32) {
+    let original: extern "system" fn(usize, u32) = unsafe { std::mem::transmute(SET_BAND.load(Ordering::Acquire)) };
+    if owner != 0 {
+        let pressure = larp_hle::cardmem::pressure_level();
+        // SAFETY: the title passes the owner this function already reads.
+        let current = unsafe { ((*((owner + 13) as *const u8) >> 4) & 7) as u32 };
+        let asked = band & 0xff;
+        if keep_finer_band(current, asked, pressure, 0) {
+            if hold_frames(owner) < BAND_HOLD_FRAMES {
+                return;
+            }
+        }
+        forget_hold(owner);
+    }
+    original(owner, band);
+}
+
+/// Detours `tex_stream_owner_set_band` so a texture on a band edge does not
+/// flip coarser and finer every call. Call before the title runs.
+pub fn stream_owner_band(blake3_hex: &str, base: usize) {
+    if !door_band_hold_enabled() {
+        tracing::info!("hook: door band hold off (LARP_DOOR_BAND_HOLD=0)");
+        return;
+    }
+    const WITHOUT: &str = "streamed textures can swap at a band edge";
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts).map(|m| m.set_band) else {
+        tracing::warn!("hook: none for this build (tex_stream_owner_set_band): {WITHOUT}");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, owner_set_band as *const () as usize, &SET_BAND)
+    } {
+        Ok(()) => tracing::debug!("hook: tex_stream_owner_set_band at title+{:#x} (hold a one-step drop)", f.rva),
+        Err(e) => tracing::warn!("hook: tex_stream_owner_set_band at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
+    }
+}
+
+#[cfg(test)]
+mod band_hold_tests {
+    use super::{BAND_HOLD_FRAMES, keep_finer_band};
+
+    #[test]
+    fn one_step_drop_is_held_until_pressure_or_the_count() {
+        assert!(keep_finer_band(3, 2, 0, 0));
+        assert!(keep_finer_band(2, 1, 1, BAND_HOLD_FRAMES - 1));
+        assert!(!keep_finer_band(3, 2, 2, 0));
+        assert!(!keep_finer_band(3, 1, 0, 0));
+        assert!(!keep_finer_band(2, 3, 0, 0));
+        assert!(!keep_finer_band(3, 2, 0, BAND_HOLD_FRAMES));
+        assert!(!keep_finer_band(4, 3, 0, 0));
+    }
+}
+
 /// `frame_settings_mgr_apply` and `frame_settings_mgr_update` as they were.
 static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "diagnostics")]
