@@ -741,6 +741,19 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         pending_input(title_list, None);
         return;
     };
+    // Never tag a crop outside the copied guide, including during resizes.
+    let vector_size = if d.vectors_at_output { d.upscale } else { d.render };
+    let fits = |texture: &ID3D12Resource, [w, h]: [u32; 2]| {
+        // SAFETY: the source holds the live resource throughout this call.
+        let desc = unsafe { texture.GetDesc() };
+        w != 0 && h != 0 && u64::from(w) <= desc.Width && h <= desc.Height
+    };
+    if !fits(&depth.texture, d.render) || !fits(&vectors.texture, vector_size)
+        || !d.vectors_scale.iter().chain(d.jitter.iter()).all(|v| v.is_finite())
+    {
+        pending_input(title_list, None);
+        return;
+    }
     let Some(copies) = input_copies(&depth.texture, &vectors.texture) else {
         pending_input(title_list, None);
         return;
