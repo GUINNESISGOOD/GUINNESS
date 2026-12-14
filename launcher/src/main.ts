@@ -4400,7 +4400,7 @@ function mountShell(): void {
             </div>
           </main>
           <footer class="actionbar">
-            <p class="credits-line">Credits: Skuza, VODKA, frizzynero — for making the foundation of this launcher</p>
+            <p class="credits-line">Credits: Skuza, VODKA, frizzynero, brunofgmag, lysergia25, christopear, Yahiake — for making the foundation of this launcher</p>
             <button type="button" class="foot-status" data-action="rail-status" title="Show details">
               <span class="dot" id="rail-status-dot"></span>
               <span class="rail-status-text" id="rail-status-text" aria-live="polite">Initializing…</span>
