@@ -774,6 +774,37 @@ struct WarmBlocks {
     size: usize,
 }
 
+fn warm_limit() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static LIMIT: AtomicU64 = AtomicU64::new(0);
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let next = NEXT.load(Relaxed);
+    if now >= next && NEXT.compare_exchange(next, now + 500, Relaxed, Relaxed).is_ok() {
+        let mut mem = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the length describes the full writable Windows structure.
+        let limit = if unsafe { GlobalMemoryStatusEx(&mut mem) } == 0 { 0 }
+            else { match mem.ullAvailPhys >> 30 {
+                0..=3 => 0,
+                4..=7 => 64 << 20,
+                _ => 256 << 20,
+            }};
+        LIMIT.store(limit, Relaxed);
+        if let Ok(mut cache) = warm_blocks().try_lock() {
+            if cache.size > limit as usize {
+                let retired = std::mem::take(&mut *cache);
+                drop(cache);
+                drop(retired);
+            }
+        }
+    }
+    LIMIT.load(Relaxed) as usize
+}
+
 fn warm_blocks() -> &'static std::sync::Mutex<WarmBlocks> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<WarmBlocks>> = std::sync::OnceLock::new();
     CACHE.get_or_init(Default::default)
@@ -878,8 +909,8 @@ impl Wanted<'_> {
             UNREADY.fetch_add(1, Relaxed);
             return None;
         }
-        let limit = 64 << 20;
-        if !check() {
+        let limit = warm_limit();
+        if limit != 0 && !check() {
             if let Ok(cache) = warm_blocks().try_lock() {
                 if let Some((path, data)) = cache.entries.get(&self.key) {
                     if path == &self.file.path {
