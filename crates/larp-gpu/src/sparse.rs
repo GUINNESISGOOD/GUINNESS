@@ -291,17 +291,28 @@ impl Sparse {
         // the graphics queue stalls the copy queue, causing streaming hitches.
         if class == Class::Geometry {
             let vram = host.adapter_memory();
-            if geometry_whole_fits(vram) {
+            let budget = crate::cardmem::figures().map(|f| f.budget).unwrap_or(0);
+            // Whole buffers only when both the card and the live DXGI budget
+            // have room. A 16 GB card whose budget is ~13.9 GB stays tiled.
+            if geometry_whole_fits(vram) && budget >= 15 << 30 {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::info!(
                         vram_mb = vram >> 20,
-                        "streamed geometry: buffers committed whole in VRAM, not tile-mapped \
-                         (dedicated VRAM >= 14 GiB)"
+                        budget_mb = budget >> 20,
+                        "streamed geometry: buffers committed whole in VRAM (adapter >= 14 GiB and DXGI budget >= 15 GiB)"
                     );
                 });
                 return None;
             }
+            static TILED: std::sync::Once = std::sync::Once::new();
+            TILED.call_once(|| {
+                tracing::info!(
+                    vram_mb = vram >> 20,
+                    budget_mb = budget >> 20,
+                    "streamed geometry: tile-mapped (need adapter >= 14 GiB and DXGI budget >= 15 GiB to commit whole)"
+                );
+            });
         }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
