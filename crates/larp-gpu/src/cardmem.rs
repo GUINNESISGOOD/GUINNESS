@@ -120,9 +120,10 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less [`margin_bytes`].
-    /// Unset, that is 5% (about 95% of the budget stays available to the
-    /// title). `LARP_STREAM_PRESSURE_MARGIN_PCT=0` keeps the old thirty-second.
-    /// (LarpCity PR #5691, plus the Absinth headroom.)
+    /// Unset, that is 10% (the target is 90% of the DXGI budget, for textures,
+    /// geometry, targets, shadows, ray tracing and staging together).
+    /// `LARP_STREAM_PRESSURE_MARGIN_PCT=0` keeps the old thirty-second.
+    /// The budget is re-read every frame with `QueryVideoMemoryInfo`.
     pub(crate) fn target(&self) -> u64 {
         self.budget.saturating_sub(margin_bytes(self.budget, pressure_margin_pct()))
     }
@@ -143,9 +144,8 @@ impl Figures {
 /// (LarpCity PR #5691.)
 const MARGIN_LEAST: u64 = 160 << 20;
 /// Headroom kept under the budget when `LARP_STREAM_PRESSURE_MARGIN_PCT` is unset.
-/// 5% leaves the target at about 95% of the DXGI budget, so the streamer can
-/// keep full mips while a few hundred MB remain for the driver.
-const DEFAULT_MARGIN_PCT: u32 = 5;
+/// 10% leaves the target at 90% of the DXGI budget on every card.
+const DEFAULT_MARGIN_PCT: u32 = 10;
 
 /// Percent of the budget kept free. `0` is the old thirty-second. Anything
 /// unreadable stays at [`DEFAULT_MARGIN_PCT`]. Capped at 50 so a bad value
@@ -158,7 +158,7 @@ pub(crate) fn pressure_margin_pct() -> u32 {
             Err(_) => DEFAULT_MARGIN_PCT,
         };
         tracing::info!(
-            "card memory: streaming headroom {pct}% of the budget (0 keeps a thirty-second)"
+            "card memory: streaming headroom {pct}% of the budget (target is the rest; 0 keeps a thirty-second)"
         );
         pct
     })
@@ -855,7 +855,7 @@ mod tests {
         assert_eq!(((5226 << 20) - margin_bytes(5226 << 20, 0)) >> 20, 5226 - 5226 / 32 - 1);
         assert_eq!(margin_bytes(4096 << 20, 0), 160 << 20);
         assert_eq!(margin_bytes(16 << 30, 0), 512 << 20);
-        // The default keeps 12% free, so a 16 GB budget aims at about 88%.
+        assert_eq!(margin_bytes(16 << 30, 10), (16 << 30) * 10 / 100);
         assert_eq!(margin_bytes(16 << 30, 5), (16 << 30) * 5 / 100);
         let pct = pressure_margin_pct();
         assert_eq!(f(16 << 30).target(), (16 << 30) - margin_bytes(16 << 30, pct));

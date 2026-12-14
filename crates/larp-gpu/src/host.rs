@@ -16564,12 +16564,9 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
-        // The card's budget moved by 256 MB or more since the last look:
-        // said at once, with what was in use at the last look, so the log
-        // has the moment. (It fell from 11,242 MB to some 10,300 MB with
-        // the first world frame in seven runs, and the memory line,
-        // seconds later, was the first to show it. We reserve nothing
-        // and make the swap chain once, at the start.)
+        // The budget is sampled every frame, so it follows
+        // RegisterVideoMemoryBudgetChangeNotificationEvent without a
+        // separate callback. A move of 256 MB or more is logged at once.
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
