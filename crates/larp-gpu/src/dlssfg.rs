@@ -1903,7 +1903,11 @@ fn streamline_frame(
     if focus_regained {
         *earlier = None;
     }
-    let reset = inputs.reset || earlier.is_none();
+    // A changed output or vector grid invalidates temporal correspondence.
+    static GRID: Mutex<Option<([u32; 2], [u32; 2], [u32; 2], bool, bool)>> = Mutex::new(None);
+    let grid = (window, inputs.render, inputs.vectors_size, inputs.depth_inverted, inputs.vectors_jittered);
+    let changed_grid = held(&GRID).replace(grid) != Some(grid);
+    let reset = inputs.reset || changed || changed_grid || earlier.is_none();
     // Do not reproject against the previous scene after a history reset.
     let before = if reset { view } else { earlier.unwrap_or(view) };
     let [right, up, forward, position] = view.axes();
