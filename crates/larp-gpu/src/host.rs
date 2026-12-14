@@ -15615,6 +15615,17 @@ impl Meter {
             }
             times.sort_unstable();
             steps.sort_unstable();
+            let rate = |count: usize| {
+                let elapsed = times.iter().rev().take(count).map(|&us| u64::from(us)).sum::<u64>();
+                1e6 * count as f64 / elapsed.max(1) as f64
+            };
+            tracing::info!(
+                frames = times.len(),
+                base_fps = rate(times.len()),
+                low_1 = rate(times.len().div_ceil(100)),
+                low_01 = rate(times.len().div_ceil(1000)),
+                "base presents, reciprocal mean of slowest intervals"
+            );
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
