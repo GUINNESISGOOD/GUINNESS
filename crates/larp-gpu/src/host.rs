@@ -2573,13 +2573,8 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
-    /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
-    /// the buffer, the bytes used, and whether it is in the constant buffer
-    /// state (it decays to the common state when a submission has run).
-    card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
-    /// Per-list deduplication cache for read-only non-owned padded root SRVs
-    /// (`LARP_SHADOW_PAD_ELIDE`): `(shadow_ptr, offset, copy_len, need) -> gpu_va`.
-    card_srv_pad_cache: Mutex<Vec<((usize, u64, u64, u64), u64)>>,
+    /// GPU-only constant copies, private to this list until retirement.
+    card_constants: Mutex<CardConstants>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -3449,7 +3444,148 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
-const SPARE_MOST: u64 = 128 << 20;
+const SPARE_MOST: u64 = 64 << 20;
+
+/// Initial slab size for `HostList::card_constants` (`256 KiB`), avoiding a
+/// permanent 1 MiB per-list allocation for lists with a few constant copies.
+const CARD_CONST_FIRST: u64 = 256 << 10;
+/// Overflow slab size for `HostList::card_constants` (`1 MiB`).
+const CARD_CONST_FULL: u64 = 1 << 20;
+/// Global spare VRAM cap for pooled `card_constants` slabs (`32 MiB`).
+/// Excess slabs returned on `HostList::reset()` / `Drop` are released outside
+/// the pool lock instead of hoarded.
+const CARD_CONST_SPARE_MOST: u64 = 32 << 20;
+
+/// Global spare pool for `card_constants` device-local `Pool::Bind` slabs,
+/// mirroring [`Spare`] with a tight [`CARD_CONST_SPARE_MOST`] VRAM cap.
+struct CardConstPool<T> {
+    first: Vec<T>,
+    full: Vec<T>,
+    bytes: u64,
+}
+
+impl<T> CardConstPool<T> {
+    fn new() -> Self {
+        Self {
+            first: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FIRST) as usize),
+            full: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FULL) as usize),
+            bytes: 0,
+        }
+    }
+
+    fn take(&mut self, size: u64) -> Option<T> {
+        let slab = match size {
+            CARD_CONST_FIRST => self.first.pop()?,
+            CARD_CONST_FULL => self.full.pop()?,
+            _ => return None,
+        };
+        self.bytes -= size;
+        Some(slab)
+    }
+
+    /// Admits returned slabs up to [`CARD_CONST_SPARE_MOST`]. Excess slabs
+    /// remain in `slabs` so the caller drops their COM resources outside the lock.
+    fn give(&mut self, slabs: &mut Vec<(T, u64)>) {
+        let kept = slabs.extract_if(.., |&mut (_, size)| {
+            if !matches!(size, CARD_CONST_FIRST | CARD_CONST_FULL)
+                || size > CARD_CONST_SPARE_MOST - self.bytes
+            {
+                return false;
+            }
+            self.bytes += size;
+            true
+        });
+        for (slab, size) in kept {
+            if size == CARD_CONST_FIRST {
+                self.first.push(slab);
+            } else {
+                self.full.push(slab);
+            }
+        }
+    }
+}
+
+static CARD_CONST_SPARE: std::sync::LazyLock<Mutex<CardConstPool<ID3D12Resource>>> =
+    std::sync::LazyLock::new(|| Mutex::new(CardConstPool::new()));
+
+fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
+    if let Some(slab) = CARD_CONST_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(size)
+    {
+        return Some(slab);
+    }
+    let buffer = host.uav_buffer(Pool::Bind, size)?;
+    name(&buffer, || "list constants on the card".into());
+    Some(buffer)
+}
+
+/// Detach active slabs before taking the global pool lock or releasing COM
+/// references. This is also used by lists dropped without a final reset.
+fn return_card_constants(constants: &Mutex<CardConstants>) {
+    let mut slabs = {
+        let mut active = constants.lock().unwrap_or_else(|e| e.into_inner());
+        active.used = 0;
+        active.readable = false;
+        std::mem::take(&mut active.slabs)
+    };
+    if !slabs.is_empty() {
+        CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(&mut slabs);
+    }
+    // Excess buffers drop here, outside both locks.
+}
+
+/// Per-list active `card_constants` slabs. Returns all slabs to
+/// [`CARD_CONST_SPARE`] on `reset()` and `Drop` (zero pinned VRAM on idle lists).
+#[derive(Default)]
+struct CardConstants {
+    slabs: Vec<(ID3D12Resource, u64)>,
+    used: u64,
+    readable: bool,
+}
+
+impl CardConstants {
+    fn alloc(&mut self, host: &Host, room: u64) -> Option<(&ID3D12Resource, u64, bool)> {
+        if let Some((_, cap)) = self.slabs.last()
+            && self.used + room <= *cap
+        {
+            let at = self.used;
+            self.used += room;
+            let was_readable = self.readable;
+            return Some((&self.slabs.last()?.0, at, was_readable));
+        }
+        let size = if self.slabs.is_empty() && room <= CARD_CONST_FIRST {
+            CARD_CONST_FIRST
+        } else if room <= CARD_CONST_FULL {
+            CARD_CONST_FULL
+        } else {
+            return None;
+        };
+        let slab = take_card_const_slab(host, size)?;
+        self.slabs.push((slab, size));
+        self.used = room;
+        self.readable = false;
+        Some((&self.slabs.last()?.0, 0, false))
+    }
+}
+
+/// Order every shadow read, including fed and uploaded shadows. Only an
+/// all-zero fill has no source that could have been written by the GPU.
+fn order_card_copy<B>(
+    was_readable: bool,
+    copy_len: u64,
+    transition_dest: impl FnOnce() -> B,
+    order_source: impl FnOnce() -> B,
+    emit: impl FnOnce(&[B]),
+) {
+    match (was_readable, copy_len != 0) {
+        (true, true) => emit(&[transition_dest(), order_source()]),
+        (true, false) => emit(&[transition_dest()]),
+        (false, true) => emit(&[order_source()]),
+        (false, false) => {}
+    }
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -7827,7 +7963,6 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
-                card_srv_pad_cache: Mutex::default(),
                 card_reads: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
@@ -12261,6 +12396,7 @@ impl Host {
 impl Drop for HostList {
     fn drop(&mut self) {
         self.finish_pending_close();
+        return_card_constants(&self.card_constants);
     }
 }
 
@@ -12553,12 +12689,8 @@ impl HostList {
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         if dirty & DIRTY_CARD_CONSTANTS != 0 {
-            if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                // Every submission of the list has run: the buffer is free, and
-                // in the common state again.
-                (c.1, c.2) = (0, false);
-            }
-            self.card_srv_pad_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            // Clear runs only after every submission of this list has retired.
+            return_card_constants(&self.card_constants);
         }
         if dirty & DIRTY_NOTES != 0 {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -13297,7 +13429,6 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        const SIZE: u64 = 1 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
@@ -13306,18 +13437,8 @@ impl HostList {
         let room = len.next_multiple_of(256);
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
-        if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
-            *c = Some((buffer, 0, false));
-        }
-        let (buffer, used, readable) = c.as_mut()?;
-        let buffer: &ID3D12Resource = buffer;
-        if *used + room > SIZE {
-            return None;
-        }
-        let at = *used;
-        *used += room;
+        let (buffer, at, was_readable) = c.alloc(host, room)?;
+        let buffer = buffer.clone();
         // Read as a constant buffer (a root view) and through a raw view (a
         // table's constants): every read state a shader's buffer takes on this
         // command list type (Issue #206: omit PIXEL_SHADER_RESOURCE on COMPUTE).
@@ -13329,38 +13450,33 @@ impl HostList {
                 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
         };
+        // Only the private Pool::Bind slab is written, never a depth twin.
         self.note_gpu_work();
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            // Combine the scratch transition (if needed) with a scoped UAV
-            // barrier on `shadow.buffer` in one call (avoiding a global NULL UAV flush).
-            if *readable {
-                let barriers = [
-                    transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                    uav_barrier_for(&shadow.buffer),
-                ];
-                self.list.ResourceBarrier(&barriers);
-            } else {
-                self.list.ResourceBarrier(&[uav_barrier_for(&shadow.buffer)]);
-            }
-            self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
-            *readable = true;
+            order_card_copy(
+                was_readable,
+                len,
+                || transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
+                || uav_barrier_for(&shadow.buffer),
+                |barriers| self.list.ResourceBarrier(barriers),
+            );
+            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            c.readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
                 address as usize,
                 (address + len) as usize,
             ));
-            Some((buffer.clone(), at))
+            Some((buffer, at))
         }
     }
 
     /// Copies `copy_len` bytes from `shadow` at `address` into the list's
-    /// 256-byte-aligned `card_constants` buffer and zero-pads the tail up to
-    /// `need` bytes (`need <= 65536`), returning the GPU VA (`bias = 0`).
-    /// Used for rare truncated constant-offset promoted root SRVs so hardware
-    /// reads past `copy_len` deterministically see zeros (matching RDNA2 OOB).
+    /// globally pooled 256-byte-aligned `card_constants` slab and zero-pads the
+    /// tail up to `need` bytes (`need <= 65536`), returning the GPU VA (`bias = 0`).
     pub(crate) fn card_srv_padded(
         &self,
         shadow: &crate::shadow::Shadow,
@@ -13368,7 +13484,6 @@ impl HostList {
         copy_len: u64,
         need: u64,
     ) -> Option<u64> {
-        const SIZE: u64 = 1 << 20;
         let host = host()?;
         if need == 0 || need > 0x1_0000 || copy_len > need {
             return None;
@@ -13382,14 +13497,8 @@ impl HostList {
         } else {
             0
         };
-        let elide_pad = shadow_pad_elide() && !self.defers_gpu_write(address as usize, copy_len as usize);
-        let pad_key = (std::ptr::from_ref(shadow) as usize, offset, copy_len, need);
-        if elide_pad && copy_len > 0 && !shadow.owned() {
-            let cache = self.card_srv_pad_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&(_, cached_va)) = cache.iter().find(|&&(k, _)| k == pad_key) {
-                return Some(cached_va);
-            }
-        }
+        // The draw cache already keys padded reads on refresh and GPU write
+        // epochs. Each miss must take a fresh snapshot, even at the same VA.
         let pad_len = need - copy_len;
         let zeros_src = if pad_len > 0 {
             Some(crate::shadow::zeros_copy_source()?)
@@ -13399,18 +13508,8 @@ impl HostList {
         let room = need.next_multiple_of(256);
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
-        if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
-            *c = Some((buffer, 0, false));
-        }
-        let (buffer, used, readable) = c.as_mut()?;
-        let buffer: &ID3D12Resource = buffer;
-        if *used + room > SIZE {
-            return None;
-        }
-        let at = *used;
-        *used += room;
+        let (buffer, at, was_readable) = c.alloc(host, room)?;
+        let buffer = buffer.clone();
         let constants = if self.compute {
             D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
                 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
@@ -13419,33 +13518,26 @@ impl HostList {
                 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
         };
+        // Both the copy and its zero fill write only the private Pool::Bind slab.
         self.note_gpu_work();
-        let need_uav_barrier = copy_len > 0 && (!elide_pad || shadow.owned());
         // SAFETY: an open list; all buffer ranges verified above.
         unsafe {
-            if *readable {
-                if need_uav_barrier {
-                    let barriers = [
-                        transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                        uav_barrier_for(&shadow.buffer),
-                    ];
-                    self.list.ResourceBarrier(&barriers);
-                } else {
-                    self.list
-                        .ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                }
-            } else if need_uav_barrier {
-                self.list.ResourceBarrier(&[uav_barrier_for(&shadow.buffer)]);
-            }
+            order_card_copy(
+                was_readable,
+                copy_len,
+                || transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
+                || uav_barrier_for(&shadow.buffer),
+                |barriers| self.list.ResourceBarrier(barriers),
+            );
             if copy_len > 0 {
-                self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, copy_len);
+                self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, copy_len);
             }
             if let Some(zsrc) = zeros_src {
-                self.list.CopyBufferRegion(buffer, at + copy_len, zsrc, 0, pad_len);
+                self.list.CopyBufferRegion(&buffer, at + copy_len, zsrc, 0, pad_len);
             }
             self.list
-                .ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
-            *readable = true;
+                .ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            c.readable = true;
             if copy_len > 0 {
                 self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                     std::ptr::from_ref(shadow) as usize,
@@ -13453,14 +13545,7 @@ impl HostList {
                     (address + copy_len) as usize,
                 ));
             }
-            let va = buffer.GetGPUVirtualAddress() + at;
-            if elide_pad && copy_len > 0 && !shadow.owned() {
-                let mut cache = self.card_srv_pad_cache.lock().unwrap_or_else(|e| e.into_inner());
-                if cache.len() < 64 {
-                    cache.push((pad_key, va));
-                }
-            }
-            Some(va)
+            Some(buffer.GetGPUVirtualAddress() + at)
         }
     }
 
