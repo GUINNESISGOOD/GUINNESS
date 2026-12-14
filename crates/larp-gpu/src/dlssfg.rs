@@ -664,9 +664,9 @@ fn mismatched_idle_eviction_preserves_busy_and_matching_pairs() {
 
 /// Reuses idle copies of the same shape, or makes a pair in a free slot.
 /// If all six are held by lists or presents, this frame skips generation.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
-    let (depth_desc, depth_key) = describe(depth);
-    let (vectors_desc, vectors_key) = describe(vectors);
+fn input_copies(depth_desc: D3D12_RESOURCE_DESC, vectors_desc: D3D12_RESOURCE_DESC) -> Option<Arc<InputCopies>> {
+    let key = |desc: &D3D12_RESOURCE_DESC| (desc.Width, desc.Height, desc.Format.0);
+    let (depth_key, vectors_key) = (key(&depth_desc), key(&vectors_desc));
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
     let like = |mut desc: D3D12_RESOURCE_DESC| {
@@ -743,18 +743,20 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     };
     // Never tag a crop outside the copied guide, including during resizes.
     let vector_size = if d.vectors_at_output { d.upscale } else { d.render };
-    let fits = |texture: &ID3D12Resource, [w, h]: [u32; 2]| {
-        // SAFETY: the source holds the live resource throughout this call.
-        let desc = unsafe { texture.GetDesc() };
-        w != 0 && h != 0 && u64::from(w) <= desc.Width && h <= desc.Height
+    let depth_desc = describe(&depth.texture).0;
+    let vector_desc = describe(&vectors.texture).0;
+    let fits = |desc: &D3D12_RESOURCE_DESC, [w, h]: [u32; 2]| {
+        desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.SampleDesc.Count == 1
+            && desc.DepthOrArraySize == 1 && w != 0 && h != 0
+            && u64::from(w) <= desc.Width && h <= desc.Height
     };
-    if !fits(&depth.texture, d.render) || !fits(&vectors.texture, vector_size)
+    if !fits(&depth_desc, d.render) || !fits(&vector_desc, vector_size)
         || !d.vectors_scale.iter().chain(d.jitter.iter()).all(|v| v.is_finite())
     {
         pending_input(title_list, None);
         return;
     }
-    let Some(copies) = input_copies(&depth.texture, &vectors.texture) else {
+    let Some(copies) = input_copies(depth_desc, vector_desc) else {
         pending_input(title_list, None);
         return;
     };
