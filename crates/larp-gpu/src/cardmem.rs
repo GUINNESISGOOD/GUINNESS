@@ -120,8 +120,8 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less [`margin_bytes`].
-    /// Unset, that is 12% (about 88% of the budget stays in use). `LARP_STREAM_PRESSURE_MARGIN_PCT=0`
-    /// keeps the old thirty-second, at least [`MARGIN_LEAST`].
+    /// Unset, that is 5% (about 95% of the budget stays available to the
+    /// title). `LARP_STREAM_PRESSURE_MARGIN_PCT=0` keeps the old thirty-second.
     /// (LarpCity PR #5691, plus the Absinth headroom.)
     pub(crate) fn target(&self) -> u64 {
         self.budget.saturating_sub(margin_bytes(self.budget, pressure_margin_pct()))
@@ -143,7 +143,9 @@ impl Figures {
 /// (LarpCity PR #5691.)
 const MARGIN_LEAST: u64 = 160 << 20;
 /// Headroom kept under the budget when `LARP_STREAM_PRESSURE_MARGIN_PCT` is unset.
-const DEFAULT_MARGIN_PCT: u32 = 12;
+/// 5% leaves the target at about 95% of the DXGI budget, so the streamer can
+/// keep full mips while a few hundred MB remain for the driver.
+const DEFAULT_MARGIN_PCT: u32 = 5;
 
 /// Percent of the budget kept free. `0` is the old thirty-second. Anything
 /// unreadable stays at [`DEFAULT_MARGIN_PCT`]. Capped at 50 so a bad value
@@ -320,24 +322,24 @@ pub fn band_drop(band: u32) -> u32 {
 static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The levels the streaming pressure `level` takes off a texture in `band`:
-/// the farthest bands first, the nearest last, so what is in front of the
-/// camera keeps its detail longest.
-///
-/// | level | bands 0-1 (far) | band 2 | band 3 (near) |
-/// |-------|-----------------|--------|---------------|
-/// | 0     | 0               | 0      | 0             |
-/// | 1     | 1               | 0      | 0             |
-/// | 2     | 1               | 1      | 0             |
-/// | 3     | 2               | 1      | 1             |
-/// | 4     | 2               | 2      | 2             |
-/// (LarpCity PR #5691.)
+/// the farthest bands first. Band 3 (nearest: hair, faces, anything against
+/// the camera) is never thinned. Band 2 (nearby characters and props) is
+/// thinned only at the top level, when the card is actually out of room.
+/// A 12% headroom started this thinning while several GB were still free,
+/// which made hair and NPCs softer than the stock build.
 pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
-    let far = band <= 1;
+    if band >= 3 {
+        return 0;
+    }
+    if band == 2 {
+        return u32::from(level >= 4);
+    }
+    let far = true;
     match level {
         0 => 0,
         1 => u32::from(far),
-        2 => u32::from(band <= 2),
-        3 => 1 + u32::from(far),
+        2 => 1,
+        3 => 2,
         _ => MOST_TEXTURE_DROP,
     }
 }
@@ -854,9 +856,20 @@ mod tests {
         assert_eq!(margin_bytes(4096 << 20, 0), 160 << 20);
         assert_eq!(margin_bytes(16 << 30, 0), 512 << 20);
         // The default keeps 12% free, so a 16 GB budget aims at about 88%.
-        assert_eq!(margin_bytes(16 << 30, 12), (16 << 30) * 12 / 100);
+        assert_eq!(margin_bytes(16 << 30, 5), (16 << 30) * 5 / 100);
         let pct = pressure_margin_pct();
         assert_eq!(f(16 << 30).target(), (16 << 30) - margin_bytes(16 << 30, pct));
+    }
+
+    #[test]
+    fn near_bands_keep_full_mips_until_the_card_is_full() {
+        for level in 0..4 {
+            assert_eq!(adaptive_drop(level, 3), 0);
+            assert_eq!(adaptive_drop(level, 2), 0);
+        }
+        assert_eq!(adaptive_drop(4, 2), 1);
+        assert_eq!(adaptive_drop(4, 3), 0);
+        assert_eq!(adaptive_drop(1, 0), 1);
     }
 
     #[test]

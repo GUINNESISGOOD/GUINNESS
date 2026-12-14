@@ -2138,7 +2138,7 @@ fn lookahead_scale(scale: f32) -> f32 {
     }
     let pressure = larp_hle::cardmem::pressure_level();
     // SAFETY: the motion global for this build, laid out as the hook table says.
-    let (speed, lets, from) = unsafe {
+    let (speed, _lets, from) = unsafe {
         (
             std::ptr::read_unaligned((motion + 0x10) as *const f32),
             std::ptr::read((motion + 0x1D) as *const u8),
@@ -2146,24 +2146,17 @@ fn lookahead_scale(scale: f32) -> f32 {
         )
     };
     let driving = speed.is_finite() && from.is_finite() && speed > 0.0 && speed >= from;
-    if !driving {
+    // Do not write the title's motion-demote flag. Forcing it on made
+    // nearby characters and hair drop a mip while the camera moved.
+    if !driving || pressure >= 2 {
         return scale;
     }
-    if pressure < 2 {
-        if lets != 0 {
-            unsafe { std::ptr::write((motion + 0x1D) as *mut u8, 0) };
-        }
-        scale * (1.0 / (LOOKAHEAD_DISTANCE * LOOKAHEAD_DISTANCE))
-    } else {
-        if lets == 0 {
-            unsafe { std::ptr::write((motion + 0x1D) as *mut u8, 1) };
-        }
-        scale
-    }
+    scale * (1.0 / (LOOKAHEAD_DISTANCE * LOOKAHEAD_DISTANCE))
 }
 
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let scale = lookahead_scale(scale);
+    let dist = larp_hle::settings::draw_distance();
+    let scale = lookahead_scale(scale) / (dist * dist);
     let x = d2 * scale;
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
