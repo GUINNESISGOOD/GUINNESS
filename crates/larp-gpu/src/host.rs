@@ -1790,6 +1790,29 @@ pub(crate) fn last_frame_us() -> u32 {
     LAST_FRAME_US.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static LAST_GPU_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static WINDOW_FENCE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WINDOW_REFLEX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn last_gpu_us() -> u32 {
+    LAST_GPU_US.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn note_fence_us(us: u64) {
+    WINDOW_FENCE_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn note_reflex_us(us: u64) {
+    WINDOW_REFLEX_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn take_frame_split() -> (u64, u64) {
+    (
+        WINDOW_FENCE_US.swap(0, std::sync::atomic::Ordering::Relaxed),
+        WINDOW_REFLEX_US.swap(0, std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 fn note_window_hitch(dt_us: u32, h_us: &[u64]) {
     let current = WINDOW_HITCH_US.load(Ordering::Relaxed);
     if dt_us <= current {
@@ -3457,6 +3480,9 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if SCRATCH_ON_CARD[1].load(Ordering::Relaxed).saturating_add(size) > 256 << 20 {
+        return host.upload_buffer(Pool::Bind, size);
+    }
     if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
@@ -15505,6 +15531,7 @@ impl Meter {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
             LAST_FRAME_US.store(dt_us, Ordering::Relaxed);
+            LAST_GPU_US.store(h_us[HITCH_GPU_WAIT].min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
             note_window_hitch(dt_us, &h_us);
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
@@ -15737,6 +15764,20 @@ impl Meter {
                 _ => "frame",
             };
             crate::cardmem::budget_log(hitch_us as f64 / 1e3, cause);
+            let (fence_us, reflex_us) = take_frame_split();
+            let guest_us = hitch_us.max(LAST_FRAME_US.load(Ordering::Relaxed));
+            let gpu_us = LAST_GPU_US.load(Ordering::Relaxed);
+            let guest = u64::from(guest_us);
+            let gpu = u64::from(gpu_us);
+            let unaccounted = guest.saturating_sub(gpu).saturating_sub(fence_us.min(guest));
+            tracing::info!(
+                guest_ms = format_args!("{:.1}", guest as f64 / 1e3),
+                fence_ms = format_args!("{:.1}", fence_us as f64 / 1e3),
+                reflex_ms = format_args!("{:.1}", reflex_us as f64 / 1e3),
+                gpu_ms = format_args!("{:.1}", gpu as f64 / 1e3),
+                unaccounted_ms = format_args!("{:.1}", unaccounted as f64 / 1e3),
+                "frame split over 5 s"
+            );
             let (ahead, full, drain_ns, drain_subs) = crate::mips::take_drain_line();
             if ahead > 0 || full > 0 || drain_ns > 0 {
                 tracing::info!(

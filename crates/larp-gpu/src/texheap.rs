@@ -112,9 +112,9 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
             BLOCK_COMPACT
         }
-        // Over 12 GiB used to take 128 MiB blocks. An empty one then held
-        // too much slack on a 16 GB card, so those stay on 64 MiB too.
-        _ => BLOCK,
+        // 16 MiB blocks keep an empty tail small. 64 MiB blocks left about
+        // 1.4 GB free inside heaps on a 16 GB card.
+        _ => 16 << 20,
     }
 }
 

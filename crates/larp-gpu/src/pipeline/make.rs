@@ -830,6 +830,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     start(p, REQUESTED);
+    // During play, do not build a pipeline on the thread that wants to draw.
+    // Workers finish it; this frame skips the draw. One-time (lasting) pipelines
+    // and startup still wait, so hair and the sky are not lost.
+    if !startup_active() && !p.lasting() && !p.shaders.iter().any(|shader| shader.cull) {
+        return p.made.get()?.as_ref();
+    }
     if p.shaders.iter().any(|shader| shader.cull) {
         wait_for(p, frame);
     } else if waits_for_all() {

@@ -444,22 +444,26 @@ pub fn tick_begin() {
     {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        let slept_ok = if crate::host::last_frame_us() > 30_000 || crate::cardmem::under_pressure() {
-            // The frame before was already late. Reflex's sleep would stack
-            // another wait on top of the hitch (seen as reflex_ms beside thin_wait).
-            true
-        } else {
+        let gpu_bound = {
+            let gpu = crate::host::last_gpu_us();
+            let frame = crate::host::last_frame_us();
+            gpu > 12_000 && u64::from(gpu) * 2 > u64::from(frame)
+        };
+        let slept_ok = if gpu_bound {
             match api {
             Backend::Streamline => crate::streamline::reflex_sleep(frame),
             // SAFETY: the host device.
             Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
             }
+        } else {
+            true
         };
         if !slept_ok {
             REFUSED.fetch_add(1, Relaxed);
         }
         let slept = before.elapsed().as_micros() as u64;
         crate::host::note_hitch_us(crate::host::HITCH_REFLEX, slept);
+        crate::host::note_reflex_us(slept);
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);

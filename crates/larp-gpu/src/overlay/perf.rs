@@ -818,8 +818,12 @@ mod sampler {
                     if f.used > f.budget { Tone::Fixed } else { Tone::Value },
                 ));
                 rows.push(line(
-                    "reclaimed",
-                    format!("{} MB off-screen", crate::cardmem::session_trimmed_bytes() >> 20),
+                    "split",
+                    format!(
+                        "frame {} ms  gpu {} ms",
+                        crate::host::last_frame_us() as f64 / 1e3,
+                        crate::host::last_gpu_us() as f64 / 1e3
+                    ),
                     Tone::Dim,
                 ));
                 if f.used > f.budget {
