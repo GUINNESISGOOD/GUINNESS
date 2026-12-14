@@ -678,6 +678,18 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
+static EMPTY_OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+
+pub(crate) fn recycle(mut batch: Vec<Op>) {
+    if batch.capacity() > 4096 { return }
+    batch.clear();
+    if let Ok(mut spare) = EMPTY_OPS.try_lock() {
+        if spare.capacity() < batch.capacity() {
+            std::mem::swap(&mut *spare, &mut batch);
+        }
+    }
+}
+
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
@@ -686,7 +698,10 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut ops = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if ops.is_empty() { return Vec::new() }
+    let empty = EMPTY_OPS.try_lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+    std::mem::replace(&mut *ops, empty)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
