@@ -1341,6 +1341,9 @@ fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
 /// `try_send`: the submitting thread never waits for a place in the queue.
 /// ported from larpcity/larp 3bb6c427
 fn made_ahead(hosted: &Arc<Hosted>) {
+    if crate::cardmem::texture_upgrade_cap() == 0 {
+        return;
+    }
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }
@@ -1951,6 +1954,8 @@ struct Stored {
     /// kept, at `since` in [`Store::kept`], of `bytes`.
     users: u32,
     since: u64,
+    /// Frame the texture was kept. Not dropped again for about two seconds.
+    kept_frame: u64,
     bytes: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
@@ -2021,7 +2026,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, kept_frame: 0, bytes: 0, hashes });
         true
     }
 
@@ -2039,7 +2044,7 @@ impl Store {
             return;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        (s.since, s.bytes, s.kept_frame) = (self.tick, bytes, crate::frame::current());
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -2071,8 +2076,17 @@ impl Store {
             return;
         };
         let cap = kept_cap();
-        self.limit = if crate::cardmem::under_pressure() && cap.is_none() {
+        let legacy = crate::cardmem::legacy_streaming();
+        self.limit = if legacy && crate::cardmem::under_pressure() && cap.is_none() {
             0
+        } else if !legacy && f.used > f.target() {
+            // One chunk this frame, down toward the target minus 300 MB. Not a full dump.
+            let floor = f.target().saturating_sub(300 << 20);
+            if f.used <= floor {
+                kept_limit(f.target(), cap)
+            } else {
+                self.kept_bytes.saturating_sub(16 << 20)
+            }
         } else {
             kept_limit(f.target(), cap)
         };
@@ -2084,7 +2098,7 @@ impl Store {
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
-        if asked == 0 {
+        if asked == 0 || !crate::cardmem::legacy_streaming() {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
@@ -2126,7 +2140,14 @@ impl Store {
     }
 
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let (&since, name) = self.kept.first_key_value()?;
+        if !crate::cardmem::legacy_streaming()
+            && self.by_name.get(name).is_some_and(|s| frame.saturating_sub(s.kept_frame) < 120)
+        {
+            return None;
+        }
+        let name = *name;
+        self.kept.remove(&since)?;
         self.drop_named(frame, name)
     }
 
@@ -2237,8 +2258,18 @@ static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Whether the compaction runs ([`compact`]): on, unless
 /// `LARP_COMPACT_TEXTURES=0`.
 fn compact_enabled() -> bool {
+    if crate::cardmem::legacy_streaming() {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_COMPACT_TEXTURES").as_deref() != Ok("0"))
+    // Off unless asked. Moving shown textures every frame while the card sits
+    // on the budget flickers the picture and stalls the submit thread.
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_COMPACT_TEXTURES").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "always")
+        )
+    })
 }
 
 /// The subresources of a texture of `desc` with one plane; none for a format

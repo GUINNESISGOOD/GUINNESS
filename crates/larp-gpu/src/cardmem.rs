@@ -151,6 +151,9 @@ const DEFAULT_MARGIN_PCT: u32 = 10;
 /// unreadable stays at [`DEFAULT_MARGIN_PCT`]. Capped at 50 so a bad value
 /// cannot push the target to nothing.
 pub(crate) fn pressure_margin_pct() -> u32 {
+    if legacy_streaming() {
+        return 5;
+    }
     static PCT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PCT.get_or_init(|| {
         let pct = match std::env::var("LARP_STREAM_PRESSURE_MARGIN_PCT") {
@@ -184,14 +187,40 @@ const HELD: Duration = Duration::from_millis(50);
 // sparse registry or input-copy pool lock.
 static TRIM_PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// "0.1.0 streaming" in F10. On restores the 95% target, full cache dumps and heap compaction.
+static LEGACY_STREAMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_legacy_streaming(on: bool) {
+    LEGACY_STREAMING.store(on, Relaxed);
+}
+
+pub fn legacy_streaming() -> bool {
+    LEGACY_STREAMING.load(Relaxed)
+}
+
+/// How many texture upgrades a frame the streamer may start.
+/// 40 with room and no pressure, 10 at pressure 1, none while the card is
+/// over the target or at pressure 2 or higher. The legacy switch keeps 40.
+pub fn texture_upgrade_cap() -> u32 {
+    if legacy_streaming() {
+        return 40;
+    }
+    let Some(f) = figures() else { return 40 };
+    if f.used.saturating_add(64 << 20) > f.target() || pressure_level() >= 2 {
+        return 0;
+    }
+    if pressure_level() == 1 { 10 } else { 40 }
+}
+
 pub(crate) fn under_pressure() -> bool {
     TRIM_PRESSURE.load(Relaxed)
 }
 
 fn pressure(f: Figures, was: bool) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let hold = if legacy_streaming() { 256 << 20 } else { 300 << 20 };
     *ON.get_or_init(|| crate::optimization("LARP_VRAM_TRIM"))
-        && f.budget != 0 && f.used >= f.target().saturating_sub(if was { 256 << 20 } else { 0 })
+        && f.budget != 0 && f.used >= f.target().saturating_sub(if was { hold } else { 0 })
 }
 
 #[test]
@@ -201,7 +230,7 @@ fn budget_hysteresis_keeps_trim_stable() {
     let f = Figures { used: target - 1, ..base };
     assert!(!pressure(f, false));
     assert!(pressure(f, true));
-    assert!(!pressure(Figures { used: target - (256 << 20) - 1, ..base }, true));
+    assert!(!pressure(Figures { used: target - (300 << 20) - 1, ..base }, true));
 }
 
 /// The last look at the system: the frame and the time of it, what it
@@ -701,6 +730,41 @@ static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Counts `n` of `what` (one of the constants above).
 pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
+    if what == KEPT_DROPPED_BYTES {
+        WINDOW_TRIMMED.fetch_add(n, Relaxed);
+    }
+}
+
+static WINDOW_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn take_trimmed_bytes() -> u64 {
+    WINDOW_TRIMMED.swap(0, Relaxed)
+}
+
+/// One line for the 5 s frame log: use, target, budget, pressure and pool sizes.
+pub(crate) fn budget_log(longest_ms: f64, cause: &str) {
+    let Some(f) = figures() else { return };
+    let mb = |b: u64| b >> 20;
+    let a = crate::hostmem::now();
+    let pool = |p: crate::hostmem::Pool| mb(a.pools[p as usize][crate::hostmem::Place::Card as usize]);
+    tracing::info!(
+        vram_used_mb = mb(f.used),
+        target_mb = mb(f.target()),
+        budget_mb = mb(f.budget),
+        pressure = pressure_level(),
+        trim = under_pressure(),
+        textures_mb = pool(crate::hostmem::Pool::Streamed) + pool(crate::hostmem::Pool::Textures),
+        geometry_mb = pool(crate::hostmem::Pool::Geometry),
+        raytracing_mb = pool(crate::hostmem::Pool::RayTracing),
+        upload_mb = pool(crate::hostmem::Pool::Upload),
+        targets_mb = pool(crate::hostmem::Pool::FrameGen) + pool(crate::hostmem::Pool::Sharpen),
+        trimmed_mb = mb(take_trimmed_bytes()),
+        format_conversion_mb = 0,
+        alignment_saved_mb = mb(COUNT[PLACED_SMALL_SAVED].load(Relaxed)),
+        longest_ms = format_args!("{longest_ms:.1}"),
+        cause,
+        "card memory over 5 s"
+    );
 }
 
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
