@@ -2126,13 +2126,10 @@ impl Store {
         self.limit = if legacy && crate::cardmem::under_pressure() && cap.is_none() {
             0
         } else if !legacy && f.used > f.target() {
-            let chunk = if f.used > f.budget { 48 << 20 } else { 16 << 20 };
-            let floor = f.target().saturating_sub(300 << 20);
-            if f.used <= floor {
-                kept_limit(f.target(), cap)
-            } else {
-                self.kept_bytes.saturating_sub(chunk)
-            }
+            // Recover only unused handles. Leave active views to their owners.
+            let debt = f.used - f.target();
+            let step = (debt / 8).clamp(16 << 20, 96 << 20);
+            self.kept_bytes.saturating_sub(step).min(kept_limit(f.target(), cap))
         } else {
             kept_limit(f.target(), cap)
         };
