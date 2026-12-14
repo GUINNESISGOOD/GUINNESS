@@ -2223,17 +2223,23 @@ fn keep_finer_band(current: u32, asked: u32, pressure: u32, held: u8) -> bool {
 }
 
 static SET_BAND: AtomicUsize = AtomicUsize::new(0);
-static BAND_HOLDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, u8>>> =
+static BAND_HOLDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, (u64, u64, u32)>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-fn hold_frames(owner: usize) -> u8 {
+fn hold_frames(owner: usize, asked: u32) -> u8 {
+    let now = larp_gpu::frame::current();
     let mut holds = BAND_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
-    if holds.len() > 2048 {
-        holds.clear();
+    if holds.len() >= 4096 && !holds.contains_key(&owner) {
+        holds.retain(|_, (_, last, _)| now.saturating_sub(*last) <= 8);
+        if holds.len() >= 4096 { return BAND_HOLD_FRAMES }
     }
-    let n = holds.entry(owner).or_insert(0);
-    *n = n.saturating_add(1);
-    *n
+    let (start, last, target) = holds.entry(owner).or_insert((now, now, asked));
+    if *target != asked || now.saturating_sub(*last) > 8 {
+        *start = now;
+        *target = asked;
+    }
+    *last = now;
+    now.saturating_sub(*start).min(255) as u8
 }
 
 fn forget_hold(owner: usize) {
@@ -2243,7 +2249,7 @@ fn forget_hold(owner: usize) {
 }
 
 /// In place of `tex_stream_owner_set_band(owner, band)`: the title's own
-/// call, except a one-step drop is held for [`BAND_HOLD_FRAMES`] calls while
+/// call, except a one-step drop is held for [`BAND_HOLD_FRAMES`] frames while
 /// the card still has room. The band lives in byte +13, bits 4-6 (3 finest).
 extern "system" fn owner_set_band(owner: usize, band: u32) {
     let original: extern "system" fn(usize, u32) = unsafe { std::mem::transmute(SET_BAND.load(Ordering::Acquire)) };
@@ -2253,7 +2259,7 @@ extern "system" fn owner_set_band(owner: usize, band: u32) {
         let current = unsafe { ((*((owner + 13) as *const u8) >> 4) & 7) as u32 };
         let asked = band & 0xff;
         if keep_finer_band(current, asked, pressure, 0) {
-            if hold_frames(owner) < BAND_HOLD_FRAMES {
+            if hold_frames(owner, asked) < BAND_HOLD_FRAMES {
                 return;
             }
         }
