@@ -199,17 +199,22 @@ pub fn legacy_streaming() -> bool {
 }
 
 /// How many texture upgrades a frame the streamer may start.
-/// 40 with room and no pressure, 10 at pressure 1, none while the card is
-/// over the target or at pressure 2 or higher. The legacy switch keeps 40.
+/// Keep demand progressing under pressure when there is space in the
+/// existing texture pools. Heap slack is an estimate, not a reservation.
 pub fn texture_upgrade_cap() -> u32 {
     if legacy_streaming() {
         return 40;
     }
     let Some(f) = figures() else { return 40 };
-    if f.used.saturating_add(64 << 20) > f.target() || pressure_level() >= 2 {
-        return 0;
+    let level = pressure_level();
+    if f.used.saturating_add(64 << 20) > f.target() || level >= 2 {
+        let room = texture_heap_room();
+        if f.used >= f.budget || room < 64 << 20 {
+            return 0;
+        }
+        return if room >= 256 << 20 && f.budget - f.used >= 128 << 20 { 4 } else { 1 };
     }
-    if pressure_level() == 1 { 10 } else { 40 }
+    if level == 1 { 10 } else { 40 }
 }
 
 /// Whether an ahead-of-frame mip texture may consume card memory.

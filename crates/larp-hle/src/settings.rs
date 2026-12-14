@@ -1237,6 +1237,30 @@ pub unsafe fn updating(manager: usize) {
     unsafe { count::entered(manager) };
 }
 
+/// Re-evaluate the live limit on the manager thread. A frame can skip
+/// this adjustment when another thread is editing the settings.
+///
+/// # Safety
+/// The caller owns the current settings block at the update condition.
+unsafe fn pace_texture_upgrades(manager: usize) {
+    let Ok(guard) = STATE.try_lock() else { return };
+    let Some(s) = guard.as_ref() else { return };
+    let Some(m) = s.manager else { return };
+    let Some(opt) = s.opts.iter().find(|o| o.def.key == "max_tex_upgrades_per_frame") else { return };
+    let block = (manager + m.current_at) as *mut u8;
+    let target = opt.def.target;
+    let chosen = opt.written();
+    drop(guard);
+    let cap = f64::from(larp_gpu::cardmem::texture_upgrade_cap());
+    let limit = chosen.map_or(cap, |v| v.min(cap));
+    // SAFETY: the matching build supplies both the block and its field layout.
+    unsafe {
+        if get(block, target) != Some(limit) {
+            put(block, target, limit);
+        }
+    }
+}
+
 /// At the entry of `frame_settings_mgr_needs_update(manager)`: a change
 /// waiting to take effect in this run goes to the manager's set in a copy
 /// of its current block, unless the manager holds a pending or a
@@ -1256,30 +1280,10 @@ pub unsafe fn updating(manager: usize) {
 /// # Safety
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
-/// Writes the live upgrade cap into the current settings block. Not on the render thread.
-///
-/// # Safety
-/// `manager` is the title's settings manager.
-unsafe fn pace_texture_upgrades(manager: usize) {
-    let guard = state();
-    let Some(s) = guard.as_ref() else { return };
-    let Some(m) = s.manager else { return };
-    let chosen = s
-        .opts
-        .iter()
-        .find(|o| o.def.key == "max_tex_upgrades_per_frame")
-        .and_then(|o| o.written());
-    let mut cap = f64::from(larp_gpu::cardmem::texture_upgrade_cap());
-    if let Some(v) = chosen {
-        cap = cap.min(v);
-    }
-    let block = (manager + m.current_at) as *mut u8;
-    // SAFETY: the current block is BLOCK_SIZE and 0x560 is the upgrades field.
-    unsafe { write(block, 0x560, Kind::I32, cap) };
-}
-
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
+    // SAFETY: the update condition owns this manager at entry.
+    unsafe { pace_texture_upgrades(manager) };
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
