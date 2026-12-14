@@ -2199,9 +2199,16 @@ impl Store {
 
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (&since, name) = self.kept.first_key_value()?;
+        let grace = match crate::cardmem::figures() {
+            None => 0,
+            Some(f) if f.used >= f.budget || self.limit == 0 => 0,
+            Some(f) if f.used > f.target() => 3,
+            Some(_) if crate::cardmem::low_reserve() => 12,
+            Some(_) => 45,
+        };
         if !crate::cardmem::legacy_streaming()
-            && crate::cardmem::figures().is_none_or(|f| f.used <= f.budget)
-            && self.by_name.get(name).is_some_and(|s| frame.saturating_sub(s.kept_frame) < 120)
+            && self.kept_bytes <= self.limit.saturating_add(64 << 20)
+            && self.by_name.get(name).is_some_and(|s| frame.saturating_sub(s.kept_frame) < grace)
         {
             return None;
         }
