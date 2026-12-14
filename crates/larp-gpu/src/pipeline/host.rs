@@ -905,12 +905,22 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
+/// with promoted bindings on NVIDIA Ada. Select the unpromoted translation
+/// before building both the binding plan and the PSO. Shader hashes are
+/// stored as lowercase BLAKE3 prefixes by `shared_shader`.
+fn nvidia_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool) -> bool {
+    const SUN_TILE_HASHES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
+    host_nvidia && matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        Self::build(shaders, g, quad, false, false)
+        let lean = nvidia_lean_compute_guard(shaders, larp_shader::emit::host_nvidia());
+        Self::build(shaders, g, quad, false, lean)
     }
 
     /// With `fallback`, replaced stages run their translation instead; with
