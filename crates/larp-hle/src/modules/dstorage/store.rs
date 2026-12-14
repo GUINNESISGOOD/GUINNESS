@@ -79,6 +79,8 @@ const READY: u8 = 2;
 const FAILED: u8 = 3;
 
 // Counts since the last report (the last two are the store's size).
+static RAM_HITS: AtomicU64 = AtomicU64::new(0);
+static RAM_BYTES: AtomicU64 = AtomicU64::new(0);
 static HITS: AtomicU64 = AtomicU64::new(0);
 static HIT_BYTES: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -914,6 +916,8 @@ impl Wanted<'_> {
             if let Ok(cache) = warm_blocks().try_lock() {
                 if let Some((path, data)) = cache.entries.get(&self.key) {
                     if path == &self.file.path {
+                        RAM_HITS.fetch_add(1, Relaxed);
+                        RAM_BYTES.fetch_add(data.len() as u64, Relaxed);
                         return Some(ReadHit::Memory(data.clone()));
                     }
                 }
@@ -983,6 +987,8 @@ impl Wanted<'_> {
     /// Hands a request's decoded bytes (its decode and destination done) to
     /// the writer.
     pub(crate) fn put(self, bytes: Kept) {
+        // A newly decoded block is the first touch, before a later disk hit.
+        if !check() { self.remember(&bytes.data, warm_limit()); }
         let store = bytes.store;
         let entry = Entry {
             key: self.key,
@@ -1037,6 +1043,12 @@ pub(crate) fn report() {
         _ => "failed",
     });
     let mb = |b: u64| b as f64 / 1e6;
+    let hits = take(&RAM_HITS);
+    let bytes = take(&RAM_BYTES);
+    if hits != 0 || bytes != 0 {
+        let resident = warm_blocks().try_lock().ok().map(|cache| cache.size);
+        tracing::info!(hits, bytes, resident = ?resident, "BCPack requests served from RAM");
+    }
     tracing::debug!(
         "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
