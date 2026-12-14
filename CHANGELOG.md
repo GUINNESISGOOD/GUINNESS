@@ -1,5 +1,10 @@
 # Guinness Launcher
 
+## 0.1.2
+
+- Stay inside 90% of the DXGI budget by reclaiming off-screen copies and empty heap space, without lowering draw distance or nearby mips while there is room.
+- Keep the previous complete texture when a partial update fails, and pair single-wave particle shaders on 32-lane GPUs (VODKA 0.7.1).
+
 ## 0.1.1
 
 - Hold draw distance at 1.25, stream nearby textures on the finest mip, and keep the VRAM target at 90% of the DXGI budget so the card does not trim and reload every frame.

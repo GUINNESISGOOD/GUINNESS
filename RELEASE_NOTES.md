@@ -1,38 +1,28 @@
-# Guinness v0.1.1
+# Guinness v0.1.2
 
-Steadier frames at 3840x2160 with DLSS Quality, and the same build on a 12 GB laptop. The previous 95% VRAM target sat on the DXGI budget and trimmed textures that were loaded again a moment later. That showed up as a hitch every half second and a flickering picture.
+Full image quality inside 90% of the DXGI budget. On a 16 GB card that budget is about 13.6 GB, so the target is about 12.3 GB. The previous run sat at 14.0 GB used and 1.4 GB shared, which means Windows was paging video memory into RAM.
 
 ## Memory
 
-- The VRAM target is 90% of the DXGI budget on every card. Textures use what is left under that line.
-- Trim waits until use is over the target, then frees a small chunk toward the target minus 300 MB. Textures kept in the last two seconds stay. The trim is not a full cache dump on the submit thread.
-- Texture upgrades are 40 a frame with room, 10 under light pressure, and none while the card is over the target. Mips are not loaded ahead of that cap.
-- Beyond about 80 m the streamer does not ask for the finest mip. Anything inside about 30 m still does.
-- Streamed geometry stays tile-mapped unless the card has at least 14 GiB and the DXGI budget is at least 15 GiB. The choice is logged once.
-- Moving shown textures between heaps is off unless F10 **0.1.0 streaming** is on, or `LARP_COMPACT_TEXTURES=1`.
-- Block-compressed textures are left in BC1/BC3/BC4/BC5/BC7. The 5 second log reports format conversion as 0 MB.
+- Off-screen kept textures on sparse heaps are dropped while use is over the target. Shown textures are not moved. Empty spare heaps were already released after a short idle.
+- Past the DXGI budget, off-screen copies are freed in larger steps. Anything still in view, including textures from the last two seconds, stays.
+- Draw distance is 1.5 again. The finest mips past 80 m are allowed while there is room. They are capped only while VRAM pressure is on, and they come back when pressure drops.
+- Sun shadow quality stays the game's own setting. Ultra is still in F10.
+- Ctrl+F9 writes `logs/vram-report-<time>.txt` with the live pools, the unnamed gap, and what that gap is (driver, DLSS, swap chain, descriptor heaps, pipeline blobs).
+- F9 keeps the category bars, adds how many MB were reclaimed off-screen this session, and warns when local use is over the budget.
 
-## Picture
+The unnamed 3.1 GB is not a list of layer resources with duplicate contents. It is DXGI use minus every pool this layer accounts, so it cannot be hashed or streamed from here.
 
-- Draw distance defaults to 1.25 (F10 still goes from 1.0 to 2.0) and is held after the game resets it.
-- If the base frame rate stays under the target (default 55), or VRAM pressure is 1 or higher, far draw distance steps down toward 1.0. Nearby textures and near shadows are not reduced.
-- Sun shadow quality is the game's own again. Ultra is still in F10. The nearest two cascades still update every frame.
-- The automatic DLSS mip bias is clamped to -0.5. RCAS sharpening defaults to off. Both stay adjustable in F10.
-- DLSS preset stays Auto (sharpest): M or L on a DLSS 4.5 DLL, otherwise K.
+## VODKA 0.7.1
 
-## Launcher
+- Single-wave compute shaders that keep several group-memory counters, including particle emitters, are paired per lane on 32-lane GPUs. A divergent barrier inside a per-lane region is refused instead of risking a GPU hang. From skuza-oss/vodka `0585b408`. Thanks to brunofgmag, lysergia25, christopear and Yahiake.
+- A partial or failed texture update no longer replaces a complete 2D or 3D texture. From the same release.
 
-- F9 shows used / target / budget and the pressure level. Every 5 seconds the log prints those figures, memory by category, trimmed MB, the longest frame and its cause.
-- F10 **0.1.0 streaming** restores the previous target, cache dumps and heap compaction for comparison.
-- The launcher credits sit on the bottom bar. Updates from GitHub are unchanged.
-
-Credits stay with Skuza, VODKA and frizzynero. GPL-3.0.
+Radeon-only fixes, the Linux launcher and Frame Warp were not taken.
 
 ## Known issues
 
-- The 1% lows are still poor: frequent hitches can drop the 1% low into single digits.
-- The base frame rate can drop at times, especially when VRAM use goes over the target (memory pressure 2).
+- Alias-pool copies, title-memory mirrors, bind scratch and ray-tracing scratch are still sized by the existing allocators. Shrinking them live can drop lighting or a frame, so they were left as they are.
+- The first launch after this update rebuilds translated shaders once, because the particle pairing changes the shader output. The pipeline cache on disk can still be reused.
 
-## Next: 0.1.2
-
-Version 0.1.2 will try to optimize VRAM use without real compromises: reclaiming wasted and duplicated memory so full quality fits inside the budget, instead of lowering quality.
+Credits: Skuza, VODKA, frizzynero, brunofgmag, lysergia25, christopear, Yahiake. GPL-3.0.
