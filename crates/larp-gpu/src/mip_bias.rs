@@ -10,9 +10,9 @@
 //!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
 //! - a number (`-1.5`, `0.5`): that offset.
 //!
-//! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
+//! Auto-soft credits an existing negative sampler bias. Other modes stack
 //! on top of any in-game `manual_mip_bias` or title upscaler bias already
-//! written into the descriptor) and the sum is clamped to the D3D12 range.
+//! written into the descriptor and the sum is clamped to the D3D12 range.
 //! Kept as the title made them: comparison samplers, minimum and maximum
 //! reduction samplers, samplers whose LOD range is flat (no mip filter, or
 //! `min_lod >= max_lod`), and point samplers (point minification and
@@ -161,7 +161,8 @@ fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verd
         }
     };
     if !matches!(verdict, Verdict::Comparison | Verdict::Reduction | Verdict::Point | Verdict::FlatLod)
-        && desc.MaxAnisotropy < 16
+        // A maximum of 16 is ignored by an ordinary trilinear filter.
+        && (desc.MaxAnisotropy < 16 || (filter & 0x15 == 0x15 && filter & 0x40 == 0))
     {
         desc.Filter = D3D12_FILTER_ANISOTROPIC;
         desc.MaxAnisotropy = 16;
@@ -231,7 +232,13 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
         return desc;
     }
     let ratio = render_ratio();
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    let mut delta = offset(mode, ratio);
+    // A title sampler can already compensate for upscaling. Apply only
+    // the missing part of the automatic negative bias on those samplers.
+    if mode == Mode::AutoSoft && delta < 0.0 && desc.MipLODBias < 0.0 {
+        delta = (delta - desc.MipLODBias).min(0.0);
+    }
+    let (out, verdict) = apply(desc, delta);
     if SUMMARISED.load(Relaxed) {
         return out;
     }
