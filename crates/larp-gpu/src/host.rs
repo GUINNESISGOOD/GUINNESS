@@ -809,6 +809,7 @@ fn sweep() {
     crate::drivercache::start();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
+    crate::directslab::reclaim();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -8644,9 +8645,15 @@ impl Host {
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
-        let ops = crate::mips::take();
+        let mut ops = crate::mips::take();
         if ops.is_empty() {
             return;
+        }
+        // Keep this submission under about a millisecond. The rest stays queued.
+        const MOST_THIS_FRAME: usize = 24;
+        if ops.len() > MOST_THIS_FRAME {
+            let rest = ops.split_off(MOST_THIS_FRAME);
+            crate::mips::requeue(rest);
         }
         let drain_started = std::time::Instant::now();
         let _zone = larp_tracy::zone!("mips: the handles' copies");

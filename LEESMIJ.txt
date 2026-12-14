@@ -1,4 +1,4 @@
-Guinness Launcher v0.1.2
+Guinness Launcher v0.2.0
 ========================
 
 A community build. The base comes from Whiskey and VODKA (GPL-3.0).
@@ -26,5 +26,5 @@ Old saves are copied once, not moved.
 
 In the game
 -----------
-F9 shows Guinness v0.1.2, the DLSS preset, the target frame rate, and the live draw scale.
+F9 shows Guinness v0.2.0, the DLSS preset, the target frame rate, and the live draw scale.
 F10 is the graphics menu (draw distance, target FPS, shadow update, texture upgrades).

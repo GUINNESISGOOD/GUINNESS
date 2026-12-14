@@ -675,6 +675,18 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Puts `ops` back in front of the queue. A submission that hit its time
+/// budget leaves the rest for the next frame.
+pub(crate) fn requeue(ops: Vec<Op>) {
+    if ops.is_empty() {
+        return;
+    }
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = ops;
+    next.append(&mut *queued);
+    *queued = next;
+}
+
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
@@ -1341,9 +1353,8 @@ fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
 /// `try_send`: the submitting thread never waits for a place in the queue.
 /// ported from larpcity/larp 3bb6c427
 fn made_ahead(hosted: &Arc<Hosted>) {
-    if crate::cardmem::texture_upgrade_cap() == 0 {
-        return;
-    }
+    // Always try. Skipping this when the card is over the target put every
+    // CreateResource back on the submitting thread (0 textures made ahead).
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }

@@ -1,5 +1,11 @@
 # Guinness Launcher
 
+## 0.2.0
+
+- Make mip uploads ahead of the frame and cap how many a frame records.
+- Pack small buffer copies into shared slabs so they are not each rounded up to 64 KB.
+- Restore the full upscaler mip bias and a light sharpen after DLSS.
+
 ## 0.1.2
 
 - Stay inside 90% of the DXGI budget by reclaiming off-screen copies and empty heap space, without lowering draw distance or nearby mips while there is room.
