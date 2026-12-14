@@ -1782,10 +1782,38 @@ pub(crate) const HITCH_PSO_WAIT: usize = 9;
 static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 /// Microseconds between the last two presents. Reflex skips its sleep when this is already late.
 static LAST_FRAME_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static WINDOW_HITCH_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static WINDOW_CAUSE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static ON_BASE_FPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) fn last_frame_us() -> u32 {
     LAST_FRAME_US.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn note_window_hitch(dt_us: u32, h_us: &[u64]) {
+    let current = WINDOW_HITCH_US.load(Ordering::Relaxed);
+    if dt_us <= current {
+        return;
+    }
+    let cause = if h_us.get(HITCH_THIN_WAIT).copied().unwrap_or(0) >= h_us.get(HITCH_PSO_WAIT).copied().unwrap_or(0)
+        && h_us.get(HITCH_THIN_WAIT).copied().unwrap_or(0) >= h_us.get(HITCH_REFLEX).copied().unwrap_or(0)
+        && h_us.get(HITCH_THIN_WAIT).copied().unwrap_or(0) >= h_us.get(HITCH_GPU_WAIT).copied().unwrap_or(0)
+        && h_us[HITCH_THIN_WAIT] > 0
+    {
+        1
+    } else if h_us[HITCH_PSO_WAIT] >= h_us[HITCH_REFLEX] && h_us[HITCH_PSO_WAIT] >= h_us[HITCH_GPU_WAIT] && h_us[HITCH_PSO_WAIT] > 0 {
+        2
+    } else if h_us[HITCH_REFLEX] >= h_us[HITCH_GPU_WAIT] && h_us[HITCH_REFLEX] > 0 {
+        3
+    } else if h_us[HITCH_GPU_WAIT] > 0 {
+        4
+    } else if h_us[HITCH_PREP] > 0 {
+        5
+    } else {
+        0
+    };
+    WINDOW_HITCH_US.store(dt_us, Ordering::Relaxed);
+    WINDOW_CAUSE.store(cause, Ordering::Relaxed);
 }
 
 static PACE_LINE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -15477,6 +15505,7 @@ impl Meter {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
             LAST_FRAME_US.store(dt_us, Ordering::Relaxed);
+            note_window_hitch(dt_us, &h_us);
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
@@ -15698,6 +15727,16 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            let hitch_us = WINDOW_HITCH_US.swap(0, Ordering::Relaxed);
+            let cause = match WINDOW_CAUSE.swap(0, Ordering::Relaxed) {
+                1 => "thin_wait",
+                2 => "pso",
+                3 => "reflex",
+                4 => "gpu",
+                5 => "io",
+                _ => "frame",
+            };
+            crate::cardmem::budget_log(hitch_us as f64 / 1e3, cause);
             let (ahead, full, drain_ns, drain_subs) = crate::mips::take_drain_line();
             if ahead > 0 || full > 0 || drain_ns > 0 {
                 tracing::info!(

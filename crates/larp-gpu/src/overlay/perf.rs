@@ -805,6 +805,19 @@ mod sampler {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
             rows.push(line("DLSS", crate::dlss::active_preset_label(), Tone::Value));
+            if let Some(f) = crate::cardmem::figures() {
+                rows.push(line(
+                    "VRAM",
+                    format!(
+                        "{} / {} / {} MB  p{}",
+                        f.used >> 20,
+                        f.target() >> 20,
+                        f.budget >> 20,
+                        crate::cardmem::pressure_level()
+                    ),
+                    Tone::Value,
+                ));
+            }
             if Size::of(self.toggles) == Size::Simple {
                 if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
                     rows.push(line("1% low", rate_and_time(one), Tone::Value));
