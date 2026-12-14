@@ -2173,6 +2173,11 @@ fn lookahead_scale(scale: f32) -> f32 {
 }
 
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
+    // Vehicles, characters and anything inside about 30 m stay on the finest
+    // mip. `d2` is the title's distance squared.
+    if d2.is_finite() && d2 < 30.0 * 30.0 {
+        return 3;
+    }
     let dist = larp_hle::settings::draw_distance();
     let scale = lookahead_scale(scale) / (dist * dist);
     let x = d2 * scale;

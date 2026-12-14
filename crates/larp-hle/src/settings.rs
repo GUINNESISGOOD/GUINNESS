@@ -858,6 +858,19 @@ fn set_draw_distance(scale: f64) {
 ///
 /// # Safety
 /// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+/// Forty texture upgrades a frame unless the menu picked another count.
+///
+/// # Safety
+/// `block` must be a writable settings block.
+unsafe fn default_tex_upgrades(block: *mut u8, opts: &[Opt]) {
+    for o in opts {
+        if o.def.key == "max_tex_upgrades_per_frame" && o.written().is_none() {
+            // SAFETY: the caller's block.
+            unsafe { put(block, o.def.target, 40.0) };
+        }
+    }
+}
+
 unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
     for o in opts {
         if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
@@ -972,6 +985,8 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
+    // SAFETY: the caller's block, writable. 40 upgrades a frame unless the menu set another.
+    unsafe { default_tex_upgrades(block, &s.opts) };
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if first {
@@ -1232,6 +1247,8 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
+    // SAFETY: our copy, BLOCK_SIZE bytes.
+    unsafe { default_tex_upgrades(block, &s.opts) };
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
