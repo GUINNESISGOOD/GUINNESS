@@ -27,7 +27,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
@@ -573,6 +573,71 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     }
 }
 
+/// The title's world LOD scale (a f32 in the image). ported from larpcity/larp 58a733cb
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// The f32 bits the hold writes back. 0 means nothing is asked.
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+static LOD_LOG_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the settings update condition is hooked, so F10 changes land this frame.
+pub fn settings_live() -> bool {
+    state().as_ref().is_some_and(|s| s.live)
+}
+
+/// Where the title keeps its world LOD scale (`larp_game::hooks::LodScale`).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// The scaled `lod_scale` the draw-distance multiplier currently asks for.
+pub fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the table's global, a f32 stored as the u32 the title writes.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: same width and alignment as the title's store.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Puts the asked world LOD scale back when the title resets it to 1.0 or 0.0.
+/// Logs the active scale at most once a minute.
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let at = LOD_SCALE_AT.load(Ordering::Relaxed);
+    if let Some(was) = lod_hold(want, at) {
+        let n = LOD_SAID.load(Ordering::Relaxed);
+        if n < 16 {
+            LOD_SAID.store(n + 1, Ordering::Relaxed);
+            tracing::info!(
+                "settings: world LOD scale put back to {} (the title stored {})",
+                f32::from_bits(want),
+                f32::from_bits(was)
+            );
+        }
+    }
+    if want == 0 || at == 0 {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LOD_LOG_AT.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 60 && LOD_LOG_AT.swap(now, Ordering::Relaxed) == last {
+        tracing::info!(scale = f32::from_bits(want), "settings: active world LOD scale");
+    }
+}
+
 /// Diagnostics: what the hooks of the manager's update and of its condition
 /// saw since the last report, so a run's log says whether a change made in
 /// the menu was given, held by a flag of the manager ([`asking`] gives
@@ -834,6 +899,9 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
         };
         // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
         unsafe { put(block, o.def.target, val) };
+        if o.def.key == "lod_scale" {
+            lod_want(Some(val));
+        }
     }
 }
 
@@ -878,6 +946,9 @@ pub unsafe fn applying(block: *mut u8) {
                 }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
+                if o.def.key == "lod_scale" {
+                    lod_want(Some(v));
+                }
                 if first {
                     ours.push(format!(
                         "{} {} (the title's {})",
@@ -1097,6 +1168,7 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {

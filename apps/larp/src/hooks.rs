@@ -2482,6 +2482,27 @@ pub fn settings(blake3_hex: &str, base: usize) {
     larp_hle::settings::hooked(m, live);
 }
 
+/// Holds the title's world LOD scale at the scaled `lod_scale` the layer
+/// asked for. The title stores 1.0 and later 0.0 after startup, and its
+/// per-frame consumer divides by that global. ported from larpcity/larp 58a733cb
+pub fn lod_scale(blake3_hex: &str, base: usize) {
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
+        tracing::warn!("hook: none for this build (lod scale hold): the title's LOD start-up wins after it runs");
+        return;
+    };
+    larp_hle::settings::lod_scale_at(base + r.scale);
+    if larp_hle::settings::settings_live() {
+        return;
+    }
+    let started = std::thread::Builder::new().name("larp-lod".to_owned()).spawn(|| loop {
+        larp_hle::settings::lod_scale_once();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        tracing::warn!("settings: world LOD scale is not held, its thread did not start: {error}");
+    }
+}
+
 /// Leaves out the darker vignette when aiming or moving fast in the image at `base` when the
 /// `aim_vignette` option asks (`larp_game::hooks::AimVignette`), if it is a build we have it
 /// for: the `jne rel8` ahead of each of the exposure spot meter's two blocks becomes a
