@@ -751,6 +751,50 @@ pub(crate) struct Stored {
     start: usize,
 }
 
+pub(crate) enum ReadHit {
+    Disk(Stored),
+    Memory(std::sync::Arc<[u8]>),
+}
+
+impl ReadHit {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Disk(value) => value.bytes(),
+            Self::Memory(value) => value,
+        }
+    }
+}
+
+#[derive(Default)]
+struct WarmBlocks {
+    entries: std::collections::HashMap<Key, (Box<str>, std::sync::Arc<[u8]>)>,
+    order: std::collections::VecDeque<Key>,
+    size: usize,
+}
+
+fn warm_blocks() -> &'static std::sync::Mutex<WarmBlocks> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<WarmBlocks>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+impl Wanted<'_> {
+    fn remember(&self, bytes: &[u8], limit: usize) {
+        if !(16384..=4 << 20).contains(&bytes.len()) || bytes.len() > limit { return }
+        let data = std::sync::Arc::<[u8]>::from(bytes);
+        let Ok(mut cache) = warm_blocks().try_lock() else { return };
+        if cache.entries.contains_key(&self.key) { return }
+        while cache.size + bytes.len() > limit || cache.entries.len() >= 1024 {
+            let Some(old) = cache.order.pop_front() else { break };
+            if let Some((_, block)) = cache.entries.remove(&old) {
+                cache.size -= block.len();
+            }
+        }
+        cache.size += bytes.len();
+        cache.order.push_back(self.key);
+        cache.entries.insert(self.key, (self.file.path.clone(), data));
+    }
+}
+
 impl Stored {
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.record[self.start..]
@@ -814,13 +858,25 @@ impl Store {
 
 impl Wanted<'_> {
     /// The stored result, checked, if there is one.
-    pub(crate) fn get(&self) -> Option<Stored> {
+    pub(crate) fn get(&self) -> Option<ReadHit> {
         let store = STORE.get()?;
         if store.state.load(Acquire) != READY {
             UNREADY.fetch_add(1, Relaxed);
             return None;
         }
-        self.get_from(store)
+        let limit = 64 << 20;
+        if !check() {
+            if let Ok(cache) = warm_blocks().try_lock() {
+                if let Some((path, data)) = cache.entries.get(&self.key) {
+                    if path == &self.file.path {
+                        return Some(ReadHit::Memory(data.clone()));
+                    }
+                }
+            }
+        }
+        let hit = self.get_from(store)?;
+        if !check() { self.remember(hit.bytes(), limit); }
+        Some(ReadHit::Disk(hit))
     }
 
     fn get_from(&self, store: &Store) -> Option<Stored> {
