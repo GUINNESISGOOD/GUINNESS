@@ -1,6 +1,13 @@
-# Guinness Launcher v0.2.1
+# Guinness Launcher v0.2.2
 
 Guinness Launcher is a community build based on [Whiskey](https://github.com/nerofrizzy/Whiskey) and [VODKA](https://github.com/skuza-oss/vodka), licensed under GPL-3.0-or-later. It runs Xbox Series game files on Windows PCs with NVIDIA RTX graphics.
+
+## v0.2.2
+
+- Prioritizes command lists needed for the next submission. With async compute active, recording stays at five workers even if a higher count is requested.
+- Groups compatible shader reads, refreshes GPU-written buffer views and keeps related texture copies together. Reduces idle buffer retention and adjusts texture upgrades to the current VRAM budget.
+- Allows up to three seconds for pending storage reads and CPU texture conversion before the first world tick. Streaming continues during gameplay.
+- Keeps graphics settings unchanged. The first launch may rebuild cached shaders.
 
 ## v0.2.1
 
@@ -15,7 +22,7 @@ Guinness Launcher is a community build based on [Whiskey](https://github.com/ner
 
 ## Install
 
-1. Download `GuinnessLauncher-v0.2.1-win64.zip` from [Releases](https://github.com/GUINNESS-IS-GOOD/GUINNESS/releases).
+1. Download `GuinnessLauncher-v0.2.2-win64.zip` from [Releases](https://github.com/GUINNESS-IS-GOOD/GUINNESS/releases).
 2. Extract the archive to a folder such as `C:\Games\Guinness`.
 3. Keep the launcher, engine, updater, shader files, licenses, and README together.
 4. Start `guinness-launcher.exe` and select your game folder. Required runtimes are downloaded when needed.

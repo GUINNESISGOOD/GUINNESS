@@ -1,6 +1,6 @@
 # Guinness Launcher
 
-## Unreleased translation layer
+## 0.2.2
 
 - Keep five recording workers when async compute is active, including when a launcher requests more. Prioritize command lists that block submission and limit cached lists to 48 per queue type.
 - Combine adjacent shader buffer reads when the address and view bias cannot wrap. Restore per-thread compiler settings after translation failures.
