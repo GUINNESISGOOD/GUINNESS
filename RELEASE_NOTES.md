@@ -1,28 +1,35 @@
 # Guinness v0.1.2
 
-Full image quality inside 90% of the DXGI budget. On a 16 GB card that budget is about 13.6 GB, so the target is about 12.3 GB. The previous run sat at 14.0 GB used and 1.4 GB shared, which means Windows was paging video memory into RAM.
+This build is the replacement 0.1.2. It is aimed at frame rate: Guinness should start and play at least as fast as Whiskey v0.1.1, without new menu options.
+
+## Speed
+
+- World draw distance is the game's own scale again (1.0). Only grass and trees stay at 1.5. The extra mip loads inside 30 m, the 80 m cap, and the driving lookahead are gone, so the streamer does the same work Whiskey did.
+- The per-frame texture-upgrade write and the automatic draw-distance scaler no longer run on the game thread.
+- The render-phase detour runs only when a profiler asks for it.
+- Reflex sleeps only when the GPU is the bottleneck (more than 12 ms and at least half the frame). A CPU-bound frame does not take that sleep.
+- During play, a pipeline that is not ready is skipped for that frame and finished by a worker. One-time pipelines and the startup load still wait, so hair and the sky are not lost. Pipelines used in earlier sessions are still preloaded from the drawn-pipeline list.
+- Title fence waits no longer print a log line every few thousand wakes.
 
 ## Memory
 
-- Off-screen kept textures on sparse heaps are dropped while use is over the target. Shown textures are not moved. Empty spare heaps were already released after a short idle.
-- Past the DXGI budget, off-screen copies are freed in larger steps. Anything still in view, including textures from the last two seconds, stays.
-- Draw distance is 1.5 again. The finest mips past 80 m are allowed while there is room. They are capped only while VRAM pressure is on, and they come back when pressure drops.
-- Sun shadow quality stays the game's own setting. Ultra is still in F10.
-- Ctrl+F9 writes `logs/vram-report-<time>.txt` with the live pools, the unnamed gap, and what that gap is (driver, DLSS, swap chain, descriptor heaps, pipeline blobs).
-- F9 keeps the category bars, adds how many MB were reclaimed off-screen this session, and warns when local use is over the budget.
+- New texture heaps are 16 MB, so an empty tail cannot hold as much free space as a 64 MB block.
+- Title-memory copies stop being placed in VRAM once that pool is over 400 MB. Further copies stay in system memory.
+- New bind scratch stays off the card once card scratch passes 256 MB.
+- Use above the DXGI budget still drops off-screen textures first. F9 warns when that happens.
+- Every 5 seconds the log prints guest frame time, fence-wait time, Reflex sleep, GPU time, and the unaccounted remainder. F9 shows the last frame and GPU times. Nothing in that path runs string work on every draw while F9 is closed, except the atomics the 5 second line reads.
 
-The unnamed 3.1 GB is not a list of layer resources with duplicate contents. It is DXGI use minus every pool this layer accounts, so it cannot be hashed or streamed from here.
+## From VODKA 0.7.1
 
-## VODKA 0.7.1
+- 32-lane particle shaders keep their own group-memory counters. A divergent barrier in a per-lane region is refused. From skuza-oss/vodka `0585b408` (brunofgmag, lysergia25, christopear, Yahiake).
+- A partial texture update does not replace a complete texture.
 
-- Single-wave compute shaders that keep several group-memory counters, including particle emitters, are paired per lane on 32-lane GPUs. A divergent barrier inside a per-lane region is refused instead of risking a GPU hang. From skuza-oss/vodka `0585b408`. Thanks to brunofgmag, lysergia25, christopear and Yahiake.
-- A partial or failed texture update no longer replaces a complete 2D or 3D texture. From the same release.
-
-Radeon-only fixes, the Linux launcher and Frame Warp were not taken.
+Radeon-only changes, the Linux launcher, and Frame Warp are not in this build.
 
 ## Known issues
 
-- Alias-pool copies, title-memory mirrors, bind scratch and ray-tracing scratch are still sized by the existing allocators. Shrinking them live can drop lighting or a frame, so they were left as they are.
-- The first launch after this update rebuilds translated shaders once, because the particle pairing changes the shader output. The pipeline cache on disk can still be reused.
+- The alias pool is still the packed size of the resources that share it (about 1.9 GB at 4K). Cutting it smaller broke lighting. It is not a fixed 4 GB allocation.
+- Command-list preparation was not rewritten. A blind bind cache can drop draws. Prep still grows with the draw count.
+- The first launch rebuilds translated shaders once because of the particle pairing. The pipeline cache on disk can be reused.
 
 Credits: Skuza, VODKA, frizzynero, brunofgmag, lysergia25, christopear, Yahiake. GPL-3.0.

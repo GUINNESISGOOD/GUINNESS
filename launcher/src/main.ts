@@ -3736,6 +3736,15 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
 
 const AUTO_UPDATE_KEY = 'whiskey.autoUpdate'
 
+function plainNotes(text: string): string {
+  return text
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\*\*(.*?)\*\*/g, '$1')
+    .replace(/^\s*[-*]\s+/gm, '')
+    .replace(/\n{2,}/g, '\n')
+    .trim()
+}
+
 function autoUpdateEnabled(): boolean {
   try {
     return localStorage.getItem(AUTO_UPDATE_KEY) === '1'
@@ -3803,7 +3812,7 @@ function drawUpdateUi(): void {
       <div class="update-banner-head">
         <div class="update-banner-copy">
           <strong>Update to v${esc(updateInfo.latestVersion)}</strong>
-          <small>${esc((updateInfo.notes || '').slice(0, 280))}</small>
+          <small>${esc(plainNotes(updateInfo.notes || '').slice(0, 280))}</small>
         </div>
         <div class="update-banner-actions">
           <button type="button" class="btn sm ghost" data-action="dismiss-update">Later</button>

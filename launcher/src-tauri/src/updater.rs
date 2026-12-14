@@ -681,20 +681,20 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
 /// Download, SHA-256 verify, extract, self-replace, and relaunch Whiskey from the latest GitHub Release.
 pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInfo> {
     let info = check()?;
+    let _ = core_exe;
     if !info.update_available {
         bail!("Whiskey v{} is already up to date", info.current_version);
     }
 
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let install_dir = current_exe.parent().context("Missing install directory")?;
-    let guinness = current_exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("guinness-launcher.exe"));
+    let guinness = install_dir.join("guinness.exe").is_file();
     if !guinness {
-    let local_core = install_dir.join("whiskey.exe");
-    ensure!(current_exe.file_name().is_some_and(|n| {
-        n.eq_ignore_ascii_case("guinness-launcher.exe") || n.eq_ignore_ascii_case("whiskey-launcher.exe")
-    }) && local_core.is_file()
-        && (core_exe.as_os_str().is_empty() || core_exe.canonicalize()? == local_core.canonicalize()?),
-        "Keep guinness-launcher.exe beside whiskey.exe and select that copy before updating.");
+        let local_core = install_dir.join("whiskey.exe");
+        ensure!(
+            local_core.is_file(),
+            "Keep the launcher beside guinness.exe before updating."
+        );
     }
 
     let client = http_client(Duration::from_secs(300))?;
