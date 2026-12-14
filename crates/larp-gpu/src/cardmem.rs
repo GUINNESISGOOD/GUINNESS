@@ -212,7 +212,7 @@ pub fn texture_upgrade_cap() -> u32 {
     if pressure_level() == 1 { 10 } else { 40 }
 }
 
-pub(crate) fn under_pressure() -> bool {
+pub fn under_pressure() -> bool {
     TRIM_PRESSURE.load(Relaxed)
 }
 
@@ -732,13 +732,84 @@ pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
     if what == KEPT_DROPPED_BYTES {
         WINDOW_TRIMMED.fetch_add(n, Relaxed);
+        SESSION_TRIMMED.fetch_add(n, Relaxed);
     }
 }
 
 static WINDOW_TRIMMED: AtomicU64 = AtomicU64::new(0);
+static SESSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+pub fn session_trimmed_bytes() -> u64 {
+    SESSION_TRIMMED.load(Relaxed)
+}
 
 pub(crate) fn take_trimmed_bytes() -> u64 {
     WINDOW_TRIMMED.swap(0, Relaxed)
+}
+
+/// Writes `logs/vram-report-<time>.txt` beside the executable: live pool
+/// totals and the gap the DXGI count does not attribute to a pool.
+pub fn write_vram_report() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(dir) = exe.parent().map(|p| p.join("logs")) else { return };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("vram-report-{stamp}.txt"));
+    let text = vram_report_text();
+    if std::fs::write(&path, text).is_ok() {
+        tracing::info!(path = %path.display(), "VRAM report written (Ctrl+F9)");
+    }
+}
+
+fn vram_report_text() -> String {
+    let mb = |b: u64| b >> 20;
+    let mut out = String::new();
+    let f = figures();
+    let mem = crate::host::host().and_then(|h| h.video_memory());
+    if let Some(f) = f {
+        out.push_str(&format!(
+            "used {} MB  target {} MB  budget {} MB  pressure {}  over_budget {}\n",
+            mb(f.used),
+            mb(f.target()),
+            mb(f.budget),
+            pressure_level(),
+            f.used > f.budget
+        ));
+    }
+    if let Some(m) = mem {
+        out.push_str(&format!(
+            "shared used {} MB of a shared budget of {} MB\n",
+            mb(m[3]),
+            mb(m[2])
+        ));
+    }
+    let a = crate::hostmem::now();
+    let mut rows: Vec<(&str, u64)> = a
+        .largest(crate::hostmem::Place::Card)
+        .into_iter()
+        .map(|(p, b)| (p.name(), b))
+        .collect();
+    rows.push(("heaps' free space", a.free[crate::hostmem::Place::Card as usize]));
+    let named = a.total(crate::hostmem::Place::Card);
+    let unnamed = f.map(|f| f.used.saturating_sub(named)).unwrap_or(0);
+    rows.push(("named by no pool", unnamed));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1));
+    out.push_str(&format!("reclaimed off-screen this session {} MB\n\n", mb(session_trimmed_bytes())));
+    out.push_str("source                         MB\n");
+    for (name, bytes) in rows.iter().take(100) {
+        out.push_str(&format!("{name:<30} {:>8}\n", mb(*bytes)));
+    }
+    out.push_str(
+        "\nnamed by no pool is DXGI local use minus every pool this layer accounts.\n\
+         That gap is the driver, DLSS, the swap chain, descriptor heaps and pipeline blobs.\n\
+         Those are not separate resources this layer can stream or hash.\n",
+    );
+    out
 }
 
 /// One line for the 5 s frame log: use, target, budget, pressure and pool sizes.

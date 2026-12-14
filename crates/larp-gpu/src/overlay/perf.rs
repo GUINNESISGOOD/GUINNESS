@@ -791,10 +791,10 @@ mod sampler {
             let mut rows = vec![Row { band: Band::Head, spans: head }];
             rows.push(Row {
                 band: Band::Plain,
-                spans: vec![span(0, "Guinness v0.1.1", Tone::Dim)],
+                spans: vec![span(0, "Guinness v0.1.2", Tone::Dim)],
             });
             let banner = crate::overlay::build_banner();
-            let detail = banner.strip_prefix("Guinness v0.1.1 ").unwrap_or("");
+            let detail = banner.strip_prefix("Guinness v0.1.2 ").unwrap_or("");
             if !detail.is_empty() {
                 rows.push(Row {
                     band: Band::Plain,
@@ -815,8 +815,16 @@ mod sampler {
                         f.budget >> 20,
                         crate::cardmem::pressure_level()
                     ),
-                    Tone::Value,
+                    if f.used > f.budget { Tone::Fixed } else { Tone::Value },
                 ));
+                rows.push(line(
+                    "reclaimed",
+                    format!("{} MB off-screen", crate::cardmem::session_trimmed_bytes() >> 20),
+                    Tone::Dim,
+                ));
+                if f.used > f.budget {
+                    rows.push(line("VRAM", "OVER BUDGET — Windows is paging", Tone::Fixed));
+                }
             }
             if Size::of(self.toggles) == Size::Simple {
                 if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
