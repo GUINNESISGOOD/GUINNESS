@@ -9992,6 +9992,9 @@ impl<'a> Lower<'a> {
         let b = self.cur;
         let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let mut out = Vec::with_capacity(count as usize);
+        // Keep scalar loads on NVIDIA while investigating a driver fail-fast
+        // during deferred command recording. Preserve per-word view bias.
+        let widen = !host_nvidia();
         let mut pos = 0u32;
         while pos < count {
             let rem = count - pos;
@@ -10006,9 +10009,9 @@ impl<'a> Lower<'a> {
             // A dynamic descriptor bias can add up to twelve bytes. Only
             // widen if the biased lanes are also safe from overflow.
             let biased = shift.is_some() && !promoted_const;
-            let n = if rem >= 4 && self.s.m.raw_chunk_cannot_wrap(chunk_addr, 4, biased) {
+            let n = if widen && rem >= 4 && self.s.m.raw_chunk_cannot_wrap(chunk_addr, 4, biased) {
                 4
-            } else if rem >= 2 && self.s.m.raw_chunk_cannot_wrap(chunk_addr, 2, biased) {
+            } else if widen && rem >= 2 && self.s.m.raw_chunk_cannot_wrap(chunk_addr, 2, biased) {
                 2
             } else {
                 1
