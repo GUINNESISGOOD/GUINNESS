@@ -373,6 +373,46 @@ mod sampler {
         presents: VecDeque<(Instant, u64)>,
     }
 
+    /// Bars for the frametime graph. A bar turns warning-coloured when it is
+    /// more than one and a half times the median.
+    fn frametime_bars(times: &VecDeque<f32>) -> Vec<(u8, Tone)> {
+        let longest = times.iter().copied().fold(33.3_f32, f32::max).max(0.001);
+        let mut sorted: Vec<f32> = times.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+        times
+            .iter()
+            .map(|&ms| {
+                let tone = if ms > 1.5 * median.max(0.001) { Tone::Fixed } else { Tone::Value };
+                ((ms / longest * 255.0).clamp(0.0, 255.0) as u8, tone)
+            })
+            .collect()
+    }
+
+    /// One line for a frame that took at least 50 ms. Pipelines making or
+    /// waiting mean a compile was in flight. `trim` means VRAM pressure was
+    /// dropping caches. The rest of a hitch (a GPU wait, an upload, a
+    /// decompress) shows up as a long frame with those counters quiet.
+    fn note_hitch(ms: f32) {
+        let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+        let (used, target, budget) = crate::cardmem::figures().map_or((0, 0, 0), |f| {
+            (f.used >> 20, f.target() >> 20, f.budget >> 20)
+        });
+        tracing::info!(
+            ms = format_args!("{ms:.0}"),
+            vram_used_mb = used,
+            vram_target_mb = target,
+            vram_budget_mb = budget,
+            pressure = crate::cardmem::pressure_level(),
+            trim = crate::cardmem::under_pressure(),
+            pipelines_made = made,
+            pipelines_loaded = loaded,
+            pipelines_making = making,
+            pipelines_waiting = waiting,
+            "hitch: frame over 50 ms"
+        );
+    }
+
     impl Sampler {
         fn new(toggles: u32, now: Instant) -> Self {
             Self {
@@ -559,6 +599,9 @@ mod sampler {
             s.minute_ms += ms;
             while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
                 s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
+            }
+            if ms >= 50.0 {
+                note_hitch(ms);
             }
         }
         s.last = now;
@@ -762,11 +805,14 @@ mod sampler {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
             if Size::of(self.toggles) == Size::Simple {
-                if let Some([one, _, _]) = super::frame_lows(self.minute.iter().copied()) {
+                if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
                     rows.push(line("1% low", rate_and_time(one), Tone::Value));
+                    rows.push(line("0.1% low", rate_and_time(tenth), Tone::Value));
+                    rows.push(line("longest", format!("{longest:.0} ms"), if longest >= 50.0 { Tone::Fixed } else { Tone::Value }));
                 } else {
                     rows.push(line("1% low", "-", Tone::Dim));
                 }
+                rows.push(Row { band: Band::Bars(frametime_bars(&self.times)), spans: Vec::new() });
                 return Panel { columns: COLUMNS, rows };
             }
             // The frames' times, a bar each, the top of the graph the
