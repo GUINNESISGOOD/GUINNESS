@@ -1880,6 +1880,12 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
+    if (layout.desc.dimension == larp_formats::texture::Dimension::Tex3d || r.shown_whole) && !whole {
+        // Keep the previous complete texture. A partial or failed update must
+        // not replace it with a half-written one.
+        // ported from skuza-oss/vodka 0585b408
+        return;
+    }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -2080,12 +2086,12 @@ impl Store {
         self.limit = if legacy && crate::cardmem::under_pressure() && cap.is_none() {
             0
         } else if !legacy && f.used > f.target() {
-            // One chunk this frame, down toward the target minus 300 MB. Not a full dump.
+            let chunk = if f.used > f.budget { 48 << 20 } else { 16 << 20 };
             let floor = f.target().saturating_sub(300 << 20);
             if f.used <= floor {
                 kept_limit(f.target(), cap)
             } else {
-                self.kept_bytes.saturating_sub(16 << 20)
+                self.kept_bytes.saturating_sub(chunk)
             }
         } else {
             kept_limit(f.target(), cap)
@@ -2142,6 +2148,7 @@ impl Store {
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (&since, name) = self.kept.first_key_value()?;
         if !crate::cardmem::legacy_streaming()
+            && crate::cardmem::figures().is_none_or(|f| f.used <= f.budget)
             && self.by_name.get(name).is_some_and(|s| frame.saturating_sub(s.kept_frame) < 120)
         {
             return None;
@@ -2203,10 +2210,10 @@ pub(crate) fn submission() {
     if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
-    with_mips(|m| m.store.trim());
-    if compact_enabled() {
-        check_compaction();
-    }
+        with_mips(|m| m.store.trim());
+        if compact_enabled() || crate::cardmem::figures().is_some_and(|f| f.used > f.target()) {
+            check_compaction();
+        }
 }
 
 // ---------------------------------------------------------------------------
@@ -2342,6 +2349,11 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     let frame = crate::frame::current();
     let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
     COMPACTED[2].fetch_add(dropped, Relaxed);
+    // Shown textures stay where they are unless compaction was asked.
+    // Moving them on the copy path while the card is full flickers the picture.
+    if !compact_enabled() {
+        return;
+    }
     // The shown textures there, by texture: the handles showing each.
     struct Group {
         rank: usize,
