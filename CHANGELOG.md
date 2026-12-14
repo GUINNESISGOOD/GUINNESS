@@ -1,5 +1,17 @@
 # Guinness Launcher
 
+## Unreleased translation layer
+
+- Keep five recording workers when async compute is active, including when a launcher requests more. Prioritize command lists that block submission and limit cached lists to 48 per queue type.
+- Combine adjacent shader buffer reads when the address and view bias cannot wrap. Restore per-thread compiler settings after translation failures.
+- Use unpromoted bindings for two NVIDIA sun-tile compute shaders. Protect live descriptor updates and refresh promoted buffer snapshots after GPU writes.
+- Retire private GPU constant buffers with their command lists. Start at 256 KiB and retain at most 32 MiB of idle constant buffers. Keep the existing dedicated uploaded-buffer path.
+- Reduce optional on-card scratch and copy allocations on small budgets. Refresh texture upgrade limits as pressure changes, without changing resolution, texture quality settings or sharpening.
+- Use fast-bcpack for texture decoding, reuse storage buffers and batch cache writes. Process complete mip updates in submission order and batch GPU conversions with disjoint output ranges.
+- Before the first world tick, allow up to three seconds for submitted storage reads and queued CPU texture conversions. Later streaming and GPU submission still run normally.
+
+Selected translation, streaming and memory changes are adapted from [VODKA v0.7.3](https://github.com/skuza-oss/vodka/tree/8ae22b02f19c15bf0da60a8f0d4fb076004e88f7). No in-game performance results are claimed.
+
 ## 0.2.1
 
 - Keep the title's built-in five render-recording workers by default so its async-compute queue can stay active.
