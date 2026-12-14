@@ -1734,6 +1734,8 @@ pub(crate) fn present(
 /// shown by us and start no pacer.
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
+// A graphics fence covers the tag command, not the following presentation.
+static LAST_GUIDES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 
 // The presentation thread keeps the last eight valid Streamline counts, one
@@ -2055,6 +2057,10 @@ fn streamline_frame(
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
+    }
+    // Retain the preceding guides through the next tag and its graphics fence.
+    if let Some(previous) = held(&LAST_GUIDES).replace(inputs.copies.clone()) {
+        p.retire(Box::new(previous));
     }
     *held(&SL_WARPED) = warped_for_present;
     static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
