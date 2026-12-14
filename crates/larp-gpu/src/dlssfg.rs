@@ -1868,6 +1868,8 @@ fn streamline_frame(
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let inputs = held(&SUBMITTED).take();
     let frame = crate::reflex::presenting_frame();
+    // A failed tag or skipped frame must not present an older warped image.
+    *held(&SL_WARPED) = None;
     let mut earlier = held(&SL_EARLIER);
     let mut side = held(&SL_SIDE);
     if let Some(p) = side.as_mut() {
@@ -2133,7 +2135,11 @@ fn streamline_frame(
             *last = Some(Instant::now());
             tracing::info!(
                 status = format_args!("{status:#x}"),
+                requested_each = count + 1,
+                sync_interval = crate::host::present_params().0,
                 presented_each = presented,
+                render = ?inputs.render,
+                vectors = ?inputs.vectors_size,
                 focused,
                 observed_presents = OBSERVED.swap(0, Relaxed),
                 observed_extra = EXTRAS.swap(0, Relaxed),
@@ -2154,7 +2160,7 @@ fn streamline_frame(
     const SL_STUCK_AFTER: u32 = 90;
     const SL_STUCK_TRIES: u32 = 3;
     const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
-    if focus_regained || presented >= 2 {
+    if !continuous || focus_regained || presented >= 2 {
         STUCK.store(0, Relaxed);
         TRIES.store(0, Relaxed);
         *held(&LAST_RETRY) = None;
