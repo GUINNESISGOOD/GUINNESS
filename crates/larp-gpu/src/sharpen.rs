@@ -273,7 +273,11 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 outRGB = (lobe * (b + d + f + h) + e) * rcp(4.0 * lobe + 1.0);
 #endif
 
-    g_dst[pos] = float4(from_work(outRGB, max_lin), center.a);
+    // Bound sharpened highlights and dark troughs to the local cross.
+    // This suppresses isolated specular peaks before frame interpolation.
+    float3 lo = min(e, min(min(b, d), min(f, h)));
+    float3 hi = max(e, max(max(b, d), max(f, h)));
+    g_dst[pos] = float4(from_work(clamp(outRGB, lo, hi), max_lin), center.a);
 }
 "#;
 
