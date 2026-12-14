@@ -404,8 +404,12 @@ fn schedule_wave<'a, O, D: 'a>(
     if batch && ops.len() > 1 {
         let mut arenas = smallvec::SmallVec::<[&D; SCRATCH_ARENAS_MAX]>::new();
         let mut spans = smallvec::SmallVec::<[(usize, u64, u64); 16]>::new();
+        let mut dispatches = smallvec::SmallVec::<[&D; 16]>::new();
+        let mut ordered = true;
         for d in ops.iter().filter_map(&detile) {
+            dispatches.push(d);
             let span = region(d);
+            ordered &= spans.last().is_none_or(|last| *last <= span);
             if !arenas.iter().any(|a| region(a).0 == span.0) {
                 arenas.push(d);
             }
@@ -419,13 +423,13 @@ fn schedule_wave<'a, O, D: 'a>(
             }
             return;
         }
-        spans.sort_unstable();
+        if !ordered { spans.sort_unstable(); }
         if spans
             .windows(2)
             .all(|w| w[0].0 != w[1].0 || w[0].2 <= w[1].1)
         {
             emit(Transition(&arenas, common, uav));
-            for d in ops.iter().filter_map(&detile) {
+            for d in dispatches {
                 emit(Dispatch(d));
             }
             emit(Transition(&arenas, uav, source));
