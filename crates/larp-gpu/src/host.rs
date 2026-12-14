@@ -8563,6 +8563,7 @@ impl Host {
         if ops.is_empty() {
             return;
         }
+        let drain_started = std::time::Instant::now();
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         crate::mips::prepare_burst(&ops);
         struct Seen {
@@ -8844,6 +8845,7 @@ impl Host {
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
+        crate::mips::note_drain_ns(drain_started.elapsed().as_nanos() as u64);
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -15661,6 +15663,13 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            let (ahead, full, drain_ns, drain_subs) = crate::mips::take_drain_line();
+            if ahead > 0 || full > 0 || drain_ns > 0 {
+                tracing::info!(
+                    "mip drains over 5 s: {drain_subs} submissions, {:.1} ms in mips_send, {ahead} textures made ahead, {full} left because the ahead queue was full",
+                    drain_ns as f64 / 1e6
+                );
+            }
             self.intervals_line();
             crate::submitahead::line(frames);
             crate::reflex::line();

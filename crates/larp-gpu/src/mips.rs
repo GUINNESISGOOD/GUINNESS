@@ -1337,16 +1337,21 @@ fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
 }
 
 /// Has `hosted`'s host texture made ahead of the drain that records its
-/// upload (`Host::mips_send`), on one dedicated thread (`Ahead`).
+/// upload (`Host::mips_send`), on one dedicated thread. The hand-over is
+/// `try_send`: the submitting thread never waits for a place in the queue.
+/// ported from larpcity/larp 3bb6c427
 fn made_ahead(hosted: &Arc<Hosted>) {
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }
     static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
-    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
+    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-ahead", EARLY_MOST as usize, make_early));
     let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
     if given != Given::Queued {
         add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
+        if given == Given::Full {
+            AHEAD_FULL.fetch_add(1, Relaxed);
+        }
         hosted.not_given_early();
     }
 }
@@ -1366,7 +1371,10 @@ fn make_early(hosted: Arc<Hosted>) {
     let made = hosted.make_early();
     add(
         match made {
-            MadeEarly::Made => EARLY_MADE,
+            MadeEarly::Made => {
+                AHEAD_MADE.fetch_add(1, Relaxed);
+                EARLY_MADE
+            }
             MadeEarly::NotMade => EARLY_NOT_MADE,
             MadeEarly::Already => EARLY_ALREADY,
         },
@@ -1376,6 +1384,32 @@ fn make_early(hosted: Arc<Hosted>) {
 }
 
 const EARLY_MOST: u64 = 512;
+
+/// Textures the ahead thread made, and hand-overs it had no room for.
+/// Counted in every build for the 5 s frame line. ported from larpcity/larp 3bb6c427
+static AHEAD_MADE: AtomicU64 = AtomicU64::new(0);
+static AHEAD_FULL: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds `Host::mips_send` spent, and how many of those drains ran.
+static DRAIN_NS: AtomicU64 = AtomicU64::new(0);
+static DRAIN_SUBS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_drain_ns(ns: u64) {
+    if ns == 0 {
+        return;
+    }
+    DRAIN_NS.fetch_add(ns, Relaxed);
+    DRAIN_SUBS.fetch_add(1, Relaxed);
+}
+
+/// Made ahead, queue-full, drain nanoseconds, drain submissions since the last take.
+pub(crate) fn take_drain_line() -> (u64, u64, u64, u64) {
+    (
+        AHEAD_MADE.swap(0, Relaxed),
+        AHEAD_FULL.swap(0, Relaxed),
+        DRAIN_NS.swap(0, Relaxed),
+        DRAIN_SUBS.swap(0, Relaxed),
+    )
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Given {
