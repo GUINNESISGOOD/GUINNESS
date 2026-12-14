@@ -3489,7 +3489,7 @@ impl<T> CardConstPool<T> {
     fn give(&mut self, slabs: &mut Vec<(T, u64)>) {
         let kept = slabs.extract_if(.., |&mut (_, size)| {
             if !matches!(size, CARD_CONST_FIRST | CARD_CONST_FULL)
-                || size > CARD_CONST_SPARE_MOST - self.bytes
+                || size > idle_budget(CARD_CONST_SPARE_MOST).saturating_sub(self.bytes)
             {
                 return false;
             }
@@ -3644,6 +3644,14 @@ struct Spare<T> {
     bytes: u64,
 }
 
+fn idle_budget(normal: u64) -> u64 {
+    match crate::cardmem::pressure_level() {
+        0 => normal,
+        1 => normal / 2,
+        _ => normal / 4,
+    }
+}
+
 impl<T> Spare<T> {
     fn new() -> Self {
         // Reserve just the slots, before taking the pool lock. Even when all
@@ -3669,7 +3677,7 @@ impl<T> Spare<T> {
     /// so their resources can be freed after unlocking the pool.
     fn give(&mut self, chunks: &mut Vec<(T, u64)>) {
         let kept = chunks.extract_if(.., |&mut (_, size)| {
-            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > SPARE_MOST - self.bytes {
+            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > idle_budget(SPARE_MOST).saturating_sub(self.bytes) {
                 return false;
             }
             self.bytes += size;
