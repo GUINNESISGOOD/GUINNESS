@@ -5006,6 +5006,62 @@ impl Module {
         }
     }
 
+    fn aligned_const_offset(&self, v: V) -> Option<(V, u32)> {
+        let &Op::Bin(op, a, b) = self.op_of(v)? else {
+            return None;
+        };
+        if !matches!(op, Bin::Add | Bin::Or) {
+            return None;
+        }
+        let (base, k) = if let Some((32, k)) = self.int_k(b) {
+            (a, k as u32)
+        } else if let Some((32, k)) = self.int_k(a) {
+            (b, k as u32)
+        } else {
+            return None;
+        };
+        if op == Bin::Or {
+            let m = u32::BITS - k.leading_zeros();
+            if m >= 32 || !self.low_bits_zero(base, m, 6) {
+                return None;
+            }
+        }
+        Some((base, k))
+    }
+
+    /// Returns true iff reading `n` consecutive dwords (`n` in 1..=4) starting
+    /// at 32-bit byte offset `chunk_addr` cannot wrap around 2^32 between lanes
+    /// `0..n` (so a single `rawBufferLoad` with `mask = (1 << n) - 1` matches
+    /// per-lane 32-bit wrapping scalar loads bit-for-bit).
+    ///
+    /// Safe to call during lowering as well as after optimization: empty loop
+    /// PHIs conservatively return `u32::MAX` / `false`.
+    pub(crate) fn raw_chunk_cannot_wrap(&self, chunk_addr: V, n: u32, biased: bool) -> bool {
+        if n <= 1 {
+            return true;
+        }
+        let span = 4 * (n - 1);
+        if self.unsigned_max(chunk_addr, 32, 8) <= u64::from(u32::MAX - span - if biased { 12 } else { 0 }) {
+            return true;
+        }
+        if biased {
+            return false;
+        }
+        let min_bits = if n <= 2 { 3 } else { 4 };
+        if self.low_bits_zero(chunk_addr, min_bits, 8) {
+            return true;
+        }
+        if let Some((base, off)) = self.aligned_const_offset(chunk_addr) {
+            for bits in min_bits..=12 {
+                let align = 1u32 << bits;
+                if (off & (align - 1)) + 4 * n <= align && self.low_bits_zero(base, bits, 8) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The sum in UMax(sum, term) is already at least term if it cannot wrap.
     fn nonwrapping_max_sum(&self, op: &Op) -> Option<V> {
         let (a, b) = self.binary_i32_operands(op, 39)?;

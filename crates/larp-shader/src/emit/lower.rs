@@ -9973,6 +9973,71 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Loads `count` consecutive dwords from raw buffer `h` starting at 32-bit
+    /// byte offset `addr` with optional `view_shift` wrap guard `shift`.
+    ///
+    /// Adapted from VODKA PR #1088 with strict 32-bit wrap safety.
+    /// Emits chunk-by-4 (`mask = 15`) or chunk-by-2 (`mask = 3`) `rawBufferLoad`
+    /// calls only when the chunk's byte addresses cannot wrap around 2^32; falls
+    /// back to per-lane scalar (`mask = 1`) loads for uncertain or wrapping
+    /// addresses so 32-bit wraparound matches per-lane console semantics.
+    fn raw_buffer_load_dwords(
+        &mut self,
+        h: V,
+        addr: V,
+        shift: Option<V>,
+        count: u32,
+        promoted_const: bool,
+    ) -> Vec<V> {
+        let b = self.cur;
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mut out = Vec::with_capacity(count as usize);
+        let mut pos = 0u32;
+        while pos < count {
+            let rem = count - pos;
+            let chunk_addr = if pos == 0 {
+                addr
+            } else if let Some((32, base)) = self.s.m.int_k(addr) {
+                self.s.m.i32((base as u32).wrapping_add(4 * pos))
+            } else {
+                let off = self.s.m.i32(4 * pos);
+                self.s.m.bin(b, Bin::Add, addr, off)
+            };
+            // A dynamic descriptor bias can add up to twelve bytes. Only
+            // widen if the biased lanes are also safe from overflow.
+            let biased = shift.is_some() && !promoted_const;
+            let n = if rem >= 4 && self.s.m.raw_chunk_cannot_wrap(chunk_addr, 4, biased) {
+                4
+            } else if rem >= 2 && self.s.m.raw_chunk_cannot_wrap(chunk_addr, 2, biased) {
+                2
+            } else {
+                1
+            };
+            let a = match shift {
+                // Promoted constant-offset SRVs guarantee `chunk_addr <= 65536` and `shift <= 12`,
+                // so `chunk_addr + shift` cannot overflow and needs no saturating clamp.
+                Some(shift) if promoted_const => self.s.m.bin(b, Bin::Add, chunk_addr, shift),
+                Some(shift) => self.shifted(chunk_addr, shift),
+                None => chunk_addr,
+            };
+            let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
+            let r = self.s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+            for k in 0..n {
+                let x = self.s.m.extract(b, r, k);
+                out.push(self.as_int(x));
+            }
+            pos += n;
+        }
+        out
+    }
+
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
@@ -10013,14 +10078,21 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let (base, extra) = self.built_offset(src)?;
         let offset = &((*offset as u32).wrapping_add(base) as i32);
-        let mut addr = self.s.m.i32(*offset as u32);
+        let mut addr = (*offset != 0).then(|| self.s.m.i32(*offset as u32));
         if let Some(x) = extra {
-            addr = self.s.m.bin(c, Bin::Add, addr, x);
+            addr = Some(match addr {
+                Some(a) => self.s.m.bin(c, Bin::Add, a, x),
+                None => x,
+            });
         }
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
-            addr = self.s.m.bin(c, Bin::Add, addr, so);
+            addr = Some(match addr {
+                Some(a) => self.s.m.bin(c, Bin::Add, a, so),
+                None => so,
+            });
         }
+        let addr = addr.unwrap_or_else(|| self.s.m.i32(0));
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
             // A descriptor built around a table in the code.
             for k in 0..count {
@@ -10055,29 +10127,11 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
+            let raw: Vec<(V, V)> = self
+                .raw_buffer_load_dwords(h, addr, shift, count, false)
+                .into_iter()
+                .map(|x| (x, zero))
+                .collect();
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
@@ -10115,28 +10169,11 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let promoted_const = self.promoted_srv_reg(src).is_some() && matches!(addr, V::Const(_));
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    // Promoted constant-offset SRVs guarantee `a <= 65536` and `shift <= 12`,
-                    // so `a + shift` cannot overflow and needs no saturating clamp.
-                    Some(shift) if promoted_const => self.s.m.bin(c, Bin::Add, a, shift),
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            for (k, x) in self
+                .raw_buffer_load_dwords(h, addr, shift, count, promoted_const)
+                .into_iter()
+                .enumerate()
+            {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
