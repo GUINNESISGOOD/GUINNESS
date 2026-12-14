@@ -4374,10 +4374,6 @@ function mountShell(): void {
             ).join('')}
           </nav>
           <div class="rail-footer">
-            <p class="foundation-credit">
-              <span class="creator-tag">creator @frizzynero on X</span>
-              credit goes to Skuza and Vodka for the foundation
-            </p>
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for updates (GitHub)">
               <span class="rail-update-ver"></span>
               <span class="rail-update-label">Check updates</span>
@@ -4404,6 +4400,7 @@ function mountShell(): void {
             </div>
           </main>
           <footer class="actionbar">
+            <p class="credits-line">Credits: Skuza, VODKA, frizzynero — for making the foundation of this launcher</p>
             <button type="button" class="foot-status" data-action="rail-status" title="Show details">
               <span class="dot" id="rail-status-dot"></span>
               <span class="rail-status-text" id="rail-status-text" aria-live="polite">Initializing…</span>

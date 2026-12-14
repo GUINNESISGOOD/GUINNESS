@@ -447,6 +447,18 @@ select:disabled {
   color: var(--fg);
 }
 
+.credits-line {
+  margin: 0 8px 0 0;
+  flex: 0 1 280px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--fg-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .page-head .btn-launch {
   flex: none;
   height: 46px;
