@@ -1909,6 +1909,14 @@ fn streamline_frame(
     let changed_grid = held(&GRID).replace(grid) != Some(grid);
     let reset = inputs.reset || changed || changed_grid || earlier.is_none();
     // Do not reproject against the previous scene after a history reset.
+    let cut = earlier.as_ref().is_some_and(|last| {
+        let [_, _, forward, pos] = view.axes();
+        let [_, _, old_forward, old_pos] = last.axes();
+        let cosine: f32 = forward.iter().zip(old_forward).map(|(a, b)| a * b).sum();
+        let distance2: f32 = pos.iter().zip(old_pos).map(|(a, b)| (a - b).powi(2)).sum();
+        cosine < 0.5 || distance2 > 32.0 * 32.0 || (last.fov - view.fov).abs() > 0.35
+    });
+    let reset = reset || cut;
     let before = if reset { view } else { earlier.unwrap_or(view) };
     let [right, up, forward, position] = view.axes();
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
