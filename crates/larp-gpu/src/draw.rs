@@ -704,14 +704,14 @@ pub(crate) struct State {
     noted_pipelines: crate::host::FastSet<usize>,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
     kept_unk: Vec<KeptUnk>,
-    /// `(HostList::id, refresh_epoch, stage::seq)` for which `cbv_gpu_cache` holds
+    /// `(HostList::id, refresh_epoch, stage::seq, deferred_write_epoch)` for which `cbv_gpu_cache` holds
     /// resolved 256-byte-aligned GPU VAs for promoted static table CBVs.
-    cbv_cache_key: (u64, u64, u64),
+    cbv_cache_key: (u64, u64, u64, u64),
     cbv_gpu_cache: crate::host::FastMap<(u64, u32), u64>,
-    /// `(HostList::id, refresh_epoch, stage::seq, objects_emptied)` for which
+    /// `(HostList::id, refresh_epoch, stage::seq, objects_emptied, deferred_write_epoch)` for which
     /// `srv_gpu_cache` holds resolved 16-byte-aligned `(gpu_va, bias)` pairs for
     /// promoted static constant-offset table buffer SRVs keyed by `(i, generation, max_bytes)`.
-    srv_cache_key: (u64, u64, u64, u64),
+    srv_cache_key: (u64, u64, u64, u64, u64),
     srv_gpu_cache: crate::host::FastMap<(u32, u32, u32), (u64, u32)>,
     /// Per-list cache of CPU-padded scratch GPU VAs for truncated fed-heap
     /// promoted SRVs keyed by `(title_addr, view_len, max_bytes)`.
@@ -1352,9 +1352,9 @@ impl State {
         self.byte_views.clear();
         self.own_cache_list = 0;
         self.own_table_cache.clear();
-        self.cbv_cache_key = (0, 0, 0);
+        self.cbv_cache_key = Default::default();
         self.cbv_gpu_cache.clear();
-        self.srv_cache_key = (0, 0, 0, 0);
+        self.srv_cache_key = Default::default();
         self.srv_gpu_cache.clear();
         self.fed_srv_pad_cache.clear();
         self.srv_pad_gpu_key = (0, 0, 0, 0, 0);
@@ -3374,9 +3374,9 @@ impl State {
         kept_ptrs.clear();
         noted_pipelines.clear();
         kept_unk.reuse();
-        *cbv_cache_key = (0, 0, 0);
+        *cbv_cache_key = Default::default();
         cbv_gpu_cache.clear();
-        *srv_cache_key = (0, 0, 0, 0);
+        *srv_cache_key = Default::default();
         srv_gpu_cache.clear();
         fed_srv_pad_cache.clear();
         *srv_pad_gpu_key = (0, 0, 0, 0, 0);
@@ -4589,11 +4589,14 @@ impl State {
                     list.refresh_key().1,
                     crate::descriptor::stage::seq(),
                     self.seen.objects_emptied,
+                    list.deferred_write_epoch(),
                 );
                 if self.srv_cache_key != key {
                     self.srv_cache_key = key;
                     self.srv_gpu_cache.clear();
                     self.fed_srv_pad_cache.clear();
+                    self.srv_pad_gpu_cache.clear();
+                    self.fed_pad_gpu_cache.clear();
                 }
                 let pad_key = (key.0, key.1, list.indirect_epoch(), key.2, key.3);
                 if self.srv_pad_gpu_key != pad_key {
@@ -4895,7 +4898,7 @@ impl State {
                 }
             }
             if !stage.promoted_cbvs.is_empty() {
-                let key = (list.id(), list.refresh_key().1, crate::descriptor::stage::seq());
+                let key = (list.id(), list.refresh_key().1, crate::descriptor::stage::seq(), list.deferred_write_epoch());
                 if self.cbv_cache_key != key {
                     self.cbv_cache_key = key;
                     self.cbv_gpu_cache.clear();
@@ -6863,6 +6866,19 @@ impl State {
         if address == 0 || size == 0 {
             return crate::shadow::zeros().unwrap_or(0);
         }
+        // A previous dispatch in this list can be newer than the title's
+        // CPU mirror. Bind its shadow directly or copy on the same GPU list.
+        if list.defers_gpu_write(address as usize, size as usize)
+            && let Some(shadow) = self.memo.find_ref(address, u64::from(size), Asker::Constants)
+        {
+            let len = u64::from(size);
+            shadow.refresh(list, address, len, Ask::sized(Who::TableCbv, len));
+            let gpu = shadow.gpu(address);
+            if gpu.is_multiple_of(256) && shadow.room(address) >= len.next_multiple_of(256) {
+                return gpu;
+            }
+            return list.card_constants(shadow, address, len).unwrap_or_else(|| crate::shadow::zeros().unwrap_or(0));
+        }
         // Fast path 1: fed graphics heap (lock-free, zero-copy when 256-byte aligned;
         // per-list cached 256-aligned scratch copy when off-256).
         if let Some(shadow) = crate::heapfeed::copy_holding(address, u64::from(size)) {
@@ -6991,13 +7007,20 @@ impl State {
                     return zeros();
                 }
                 if u64::from(size) >= need {
-                    let key = (list.id(), list.refresh_key().1, crate::descriptor::stage::seq());
+                    let key = (list.id(), list.refresh_key().1, crate::descriptor::stage::seq(), list.deferred_write_epoch());
                     if self.cbv_cache_key != key {
                         self.cbv_cache_key = key;
                         self.cbv_gpu_cache.clear();
                     }
                     inc_promoted_srv(7);
                     return (self.promoted_cbv_gpu(list, compute, table_slot, entry), 0);
+                }
+                if list.defers_gpu_write(address as usize, size as usize)
+                    && let Some(shadow) = self.memo.find_ref(address, u64::from(size), Asker::Constants)
+                {
+                    let len = u64::from(size);
+                    shadow.refresh(list, address, len, Ask::sized(Who::TableSrv, len));
+                    return list.card_srv_padded(shadow, address, len, need).map(|gpu| (gpu, 0)).unwrap_or_else(zeros);
                 }
                 if let Some((_, _, sg, to)) = list.scratch_view(need) {
                     let copy_len = size as usize;
@@ -7122,7 +7145,8 @@ impl State {
             let offset = shadow.offset(address);
             let bias = (offset & 15) as u32;
             let direct_ok = len >= need && left >= need && offset >= u64::from(bias) && gpu >= u64::from(bias);
-            if !direct_ok
+            let cpu_padding = !direct_ok && !list.defers_gpu_write(address as usize, refresh_len.min(need) as usize);
+            if cpu_padding
                 && !shadow.only_held()
                 && !crate::regions::owned(address as usize, refresh_len.min(need) as usize)
                 && !crate::pieces::holds(address, refresh_len.min(need))
@@ -7137,7 +7161,7 @@ impl State {
                 inc_promoted_srv(10);
                 return ans;
             }
-            if !direct_ok
+            if cpu_padding
                 && shadow.pieces_buffer()
                 && let Some(from) =
                     crate::pieces::readable_unwritten(address, refresh_len.min(need), crate::pieces::Reader::Constants)
