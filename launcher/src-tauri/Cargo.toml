@@ -1,6 +1,6 @@
 [package]
 name = "larp-launcher"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [workspace]
@@ -19,6 +19,10 @@ tauri = { version = "2", features = ["custom-protocol"] }
 tauri-plugin-dialog = "2"
 tempfile = "3"
 zip = { version = "4", default-features = false, features = ["deflate"] }
+
+[[bin]]
+name = "guinness-updater"
+path = "src/updater_bin.rs"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_SystemInformation", "Wdk_System_SystemServices"] }

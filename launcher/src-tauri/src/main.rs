@@ -106,7 +106,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
         build_label: build_label::banner(),
-        updates_enabled: !updater::REPO.is_empty(),
+        updates_enabled: true,
         config,
         config_path: state.base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),

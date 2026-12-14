@@ -230,8 +230,106 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+const GUINNESS_REPO: &str = "GUINNESS-IS-GOOD/GUINNESS";
+
+fn guinness_check() -> Result<UpdateInfo> {
+    let none = UpdateInfo {
+        current_version: CURRENT_VERSION.to_owned(),
+        latest_version: CURRENT_VERSION.to_owned(),
+        update_available: false,
+        release_name: String::new(),
+        release_url: format!("https://github.com/{GUINNESS_REPO}/releases/latest"),
+        notes: String::new(),
+        asset_url: None,
+        asset_size: None,
+        checksums_url: None,
+        source: "GitHub".into(),
+        signed_digest: None,
+    };
+    let client = match http_client(Duration::from_secs(5)) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("update: {error:#}");
+            return Ok(none);
+        }
+    };
+    let response = match client
+        .get(format!("https://api.github.com/repos/{GUINNESS_REPO}/releases/latest"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+    {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
+            eprintln!("update: GitHub returned HTTP {}", response.status());
+            return Ok(none);
+        }
+        Err(error) => {
+            eprintln!("update: {error}");
+            return Ok(none);
+        }
+    };
+    let mut body = String::new();
+    if response.take(2_097_153).read_to_string(&mut body).is_err() {
+        return Ok(none);
+    }
+    let release: GitHubRelease = match serde_json::from_str(&body) {
+        Ok(release) => release,
+        Err(error) => {
+            eprintln!("update: {error}");
+            return Ok(none);
+        }
+    };
+    let latest_version = release.tag_name.trim().trim_start_matches(['v', 'V']).to_owned();
+    let asset = release.assets.iter().find(|a| {
+        a.name.starts_with("GuinnessLauncher") && a.name.ends_with(".zip")
+    });
+    let checksums = release.assets.iter().find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
+    let update_available = is_newer(CURRENT_VERSION, &latest_version);
+    let signed_digest = if update_available {
+        match (asset, checksums) {
+            (Some(asset), Some(sums)) => guinness_digest(&client, &sums.browser_download_url, &asset.name).ok(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if update_available && signed_digest.is_none() {
+        return Ok(none);
+    }
+    Ok(UpdateInfo {
+        signed_digest,
+        current_version: CURRENT_VERSION.to_owned(),
+        latest_version,
+        update_available,
+        release_name: release.name.filter(|n| !n.is_empty()).unwrap_or(release.tag_name),
+        release_url: if release.html_url.starts_with(&format!("https://github.com/{GUINNESS_REPO}/")) {
+            release.html_url
+        } else {
+            format!("https://github.com/{GUINNESS_REPO}/releases/latest")
+        },
+        notes: release.body.unwrap_or_default(),
+        asset_url: asset.map(|a| a.browser_download_url.clone()),
+        asset_size: asset.map(|a| a.size),
+        checksums_url: checksums.map(|a| a.browser_download_url.clone()),
+        source: "GitHub".into(),
+    })
+}
+
+fn guinness_digest(client: &Client, url: &str, asset: &str) -> Result<String> {
+    let response = client.get(url).send()?.error_for_status()?;
+    let mut body = String::new();
+    response.take(16385).read_to_string(&mut body)?;
+    ensure!(body.len() <= 16384, "Release manifest too large");
+    parse_checksum(&body, asset).context("SHA256SUMS.txt has no hash for the zip")
+}
+
 /// Only the fork selected at build time can supply an update.
+/// An empty repository checks the public Guinness releases and stays quiet offline.
 pub fn check() -> Result<UpdateInfo> {
+    if REPO.is_empty() {
+        return guinness_check();
+    }
     ensure!(!REPO.is_empty(), "This build has no Whiskey update repository configured.");
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let client = http_client(Duration::from_secs(20))?;
@@ -588,16 +686,34 @@ pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInf
     }
 
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
-    let install_dir = current_exe.parent().context("Missing Whiskey install directory")?;
+    let install_dir = current_exe.parent().context("Missing install directory")?;
+    let guinness = current_exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("guinness-launcher.exe"));
+    if !guinness {
     let local_core = install_dir.join("whiskey.exe");
     ensure!(current_exe.file_name().is_some_and(|n| {
         n.eq_ignore_ascii_case("guinness-launcher.exe") || n.eq_ignore_ascii_case("whiskey-launcher.exe")
     }) && local_core.is_file()
         && (core_exe.as_os_str().is_empty() || core_exe.canonicalize()? == local_core.canonicalize()?),
         "Keep guinness-launcher.exe beside whiskey.exe and select that copy before updating.");
+    }
 
     let client = http_client(Duration::from_secs(300))?;
     let temp = download_verified_zip(app, &client, &info, install_dir)?;
+    if guinness {
+        let zip_path = install_dir.join("guinness-update.zip");
+        temp.persist(&zip_path).context("Saving the downloaded update")?;
+        let helper = install_dir.join("guinness-updater.exe");
+        ensure!(helper.is_file(), "guinness-updater.exe is not in the install folder");
+        std::process::Command::new(&helper)
+            .arg(std::process::id().to_string())
+            .arg(&zip_path)
+            .arg(install_dir)
+            .arg(&current_exe)
+            .spawn()
+            .context("Starting guinness-updater.exe")?;
+        app.exit(0);
+        return Ok(info);
+    }
 
     emit_progress(
         app,
