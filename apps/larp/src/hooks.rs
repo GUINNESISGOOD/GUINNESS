@@ -2158,19 +2158,35 @@ fn stream_lookahead_enabled() -> bool {
     })
 }
 
-/// Scale passed to the band thresholds. Smaller means a finer band at the
-/// same distance. While driving and the card is not under pressure, pull
-/// the bands out by [`LOOKAHEAD_DISTANCE`] and stop the title coarsening
-/// textures just because the camera is moving.
+/// Sample only the motion globals for the matched title build, once per frame.
 fn lookahead_scale(scale: f32) -> f32 {
-    // Driving lookahead loaded finer mips further out and cost frame time.
-    // The title's own scale is the Whiskey behaviour.
-    let _ = scale;
-    scale
+    static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static DISTANCE: AtomicU64 = AtomicU64::new(0);
+    if !stream_lookahead_enabled() { return scale }
+    let frame = larp_gpu::frame::current();
+    let last = FRAME.load(Ordering::Relaxed);
+    if last != frame && FRAME.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let at = MOTION.load(Ordering::Acquire);
+        let mut extra = 0;
+        if at != 0 && larp_gpu::cardmem::pressure_level() == 0 {
+            // SAFETY: same build-specific streaming globals as texevents::mips.
+            let (speed, enabled, threshold) = unsafe {
+                (((at + 0x10) as *const f32).read_unaligned(),
+                 ((at + 0x1d) as *const u8).read(),
+                 ((at + 0x30) as *const f32).read_unaligned())
+            };
+            if enabled == 1 && threshold.is_finite() && threshold > 0.0 && speed.is_finite() {
+                extra = ((speed / threshold).clamp(0.0, 1.0) * 1000.0) as u64;
+            }
+        }
+        DISTANCE.store(extra, Ordering::Relaxed);
+    }
+    let radius = 1.0 + (LOOKAHEAD_DISTANCE - 1.0) * DISTANCE.load(Ordering::Relaxed) as f32 * 0.001;
+    scale / (radius * radius)
 }
 
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
+    let x = d2 * lookahead_scale(scale);
     let i = if n == 0 {
         0
     } else {
