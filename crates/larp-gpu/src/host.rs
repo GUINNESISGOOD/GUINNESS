@@ -1780,7 +1780,8 @@ pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+const HITCH_MIPS: usize = 10;
+static HITCH_US: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 /// Microseconds between the last two presents. Reflex skips its sleep when this is already late.
 static LAST_FRAME_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static WINDOW_HITCH_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1819,23 +1820,23 @@ fn note_window_hitch(dt_us: u32, h_us: &[u64]) {
     if dt_us <= current {
         return;
     }
-    let cause = if h_us.get(HITCH_THIN_WAIT).copied().unwrap_or(0) >= h_us.get(HITCH_PSO_WAIT).copied().unwrap_or(0)
-        && h_us.get(HITCH_THIN_WAIT).copied().unwrap_or(0) >= h_us.get(HITCH_REFLEX).copied().unwrap_or(0)
-        && h_us.get(HITCH_THIN_WAIT).copied().unwrap_or(0) >= h_us.get(HITCH_GPU_WAIT).copied().unwrap_or(0)
-        && h_us[HITCH_THIN_WAIT] > 0
-    {
-        1
-    } else if h_us[HITCH_PSO_WAIT] >= h_us[HITCH_REFLEX] && h_us[HITCH_PSO_WAIT] >= h_us[HITCH_GPU_WAIT] && h_us[HITCH_PSO_WAIT] > 0 {
-        2
-    } else if h_us[HITCH_REFLEX] >= h_us[HITCH_GPU_WAIT] && h_us[HITCH_REFLEX] > 0 {
-        3
-    } else if h_us[HITCH_GPU_WAIT] > 0 {
-        4
-    } else if h_us[HITCH_PREP] > 0 {
-        5
-    } else {
-        0
-    };
+    // Pick the largest observed interval. Mip work can be nested in prep,
+    // so only attribute the frame to it when it dominates preparation.
+    let mut cause = 0;
+    let mut longest = 0;
+    for (slot, label) in [
+        (HITCH_THIN_WAIT, 1), (HITCH_PSO_WAIT, 2), (HITCH_REFLEX, 3),
+        (HITCH_GPU_WAIT, 4), (HITCH_PREP, 5), (HITCH_PRESENT, 6),
+        (HITCH_FRAME_WAIT, 7), (HITCH_PRE_PREP, 8),
+    ] {
+        if h_us[slot] > longest {
+            longest = h_us[slot];
+            cause = label;
+        }
+    }
+    if h_us[HITCH_MIPS] > longest || (cause == 5 && h_us[HITCH_MIPS] > longest / 2) {
+        cause = 9;
+    }
     WINDOW_HITCH_US.store(dt_us, Ordering::Relaxed);
     WINDOW_CAUSE.store(cause, Ordering::Relaxed);
 }
@@ -8658,7 +8659,9 @@ impl Host {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
+        let mip_start = std::time::Instant::now();
         self.mips_send(number, coalesce.as_deref_mut());
+        HITCH_US[HITCH_MIPS].fetch_add(mip_start.elapsed().as_micros() as u64, Ordering::Relaxed);
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained, coalesce);
         }
@@ -15661,6 +15664,7 @@ impl Meter {
             self.intervals.push(dt_us);
             LAST_FRAME_US.store(dt_us, Ordering::Relaxed);
             LAST_GPU_US.store(h_us[HITCH_GPU_WAIT].min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
+            let stream_limit = crate::cardmem::pace_streaming(h_us[HITCH_MIPS]);
             note_window_hitch(dt_us, &h_us);
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
@@ -15669,6 +15673,8 @@ impl Meter {
                     dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
                     present_ms = format_args!("{:.1}", h_us[HITCH_PRESENT] as f64 / 1e3),
                     dlssfg_ms = format_args!("{:.1}", h_us[HITCH_DLSSFG] as f64 / 1e3),
+                    mip_ms = format_args!("{:.2}", h_us[HITCH_MIPS] as f64 / 1e3),
+                    stream_limit,
                     prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
                     pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
                     gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
@@ -15889,7 +15895,11 @@ impl Meter {
                 2 => "pso",
                 3 => "reflex",
                 4 => "gpu",
-                5 => "io",
+                5 => "prep",
+                6 => "present",
+                7 => "frame_wait",
+                8 => "pre_prep",
+                9 => "mips",
                 _ => "frame",
             };
             crate::cardmem::budget_log(hitch_us as f64 / 1e3, cause);

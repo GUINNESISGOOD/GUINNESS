@@ -198,6 +198,29 @@ pub fn legacy_streaming() -> bool {
     LEGACY_STREAMING.load(Relaxed)
 }
 
+// One update per presented frame. Slow drains cut demand immediately.
+// Four consecutive inexpensive frames permit one recovery step.
+static STREAM_LIMIT: AtomicU64 = AtomicU64::new(40);
+static LIGHT_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn pace_streaming(drain_us: u64) -> u64 {
+    let current = STREAM_LIMIT.load(Relaxed);
+    let next = if drain_us >= 3_000 {
+        LIGHT_FRAMES.store(0, Relaxed);
+        if drain_us >= 8_000 { 4 } else { (current / 2).max(4) }
+    } else if drain_us >= 1_500 {
+        LIGHT_FRAMES.store(0, Relaxed);
+        current
+    } else if current < 40 && LIGHT_FRAMES.fetch_add(1, Relaxed) >= 3 {
+        LIGHT_FRAMES.store(0, Relaxed);
+        (current + 2).min(40)
+    } else {
+        current
+    };
+    STREAM_LIMIT.store(next, Relaxed);
+    next
+}
+
 /// How many texture upgrades a frame the streamer may start.
 /// Keep demand progressing under pressure when there is space in the
 /// existing texture pools. Heap slack is an estimate, not a reservation.
@@ -205,16 +228,30 @@ pub fn texture_upgrade_cap() -> u32 {
     if legacy_streaming() {
         return 40;
     }
-    let Some(f) = figures() else { return 40 };
+    let limit = STREAM_LIMIT.load(Relaxed) as u32;
+    let (Some(f), sampled_heaps) = look() else { return limit };
     let level = pressure_level();
-    if f.used.saturating_add(64 << 20) > f.target() || level >= 2 {
-        let room = texture_heap_room();
-        if f.used >= f.budget || room < 64 << 20 {
+    // Count heap growth between DXGI samples. Slow new upgrades before
+    // reaching the point where preparation moves to the submission thread.
+    let heaps = crate::texheap::bytes().unwrap_or_default();
+    let used = f.used.saturating_add(heaps[0].saturating_sub(sampled_heaps));
+    let target = f.target().min(f.budget.saturating_mul(90) / 100);
+    let headroom = target.saturating_sub(used);
+    if headroom < 64 << 20 || level >= 2 {
+        let room = heaps[0].saturating_sub(heaps[1]).saturating_sub(crate::texheap::block());
+        if used >= f.budget || room < 64 << 20 {
             return 0;
         }
-        return if room >= 256 << 20 && f.budget - f.used >= 128 << 20 { 4 } else { 1 };
+        return if room >= 256 << 20 && f.budget - used >= 128 << 20 { 4 } else { 1 };
     }
-    if level == 1 { 10 } else { 40 }
+    let budget_cap = match headroom >> 20 {
+        0..=127 => 4,
+        128..=255 => 8,
+        256..=511 => 16,
+        512..=767 => 24,
+        _ => 40,
+    };
+    budget_cap.min(limit).min(if level == 1 { 10 } else { 40 })
 }
 
 /// Whether an ahead-of-frame mip texture may consume card memory.
