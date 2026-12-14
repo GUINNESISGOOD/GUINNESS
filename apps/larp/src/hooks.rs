@@ -1151,8 +1151,16 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
     // Cascades 2 and 3 are the far ones. The two nearest always run.
     let every = larp_hle::settings::far_shadow_every();
-    if every > 1 && (id == 25 || id == 26) && larp_gpu::frame::current() % u64::from(every) != 0 {
-        return 1;
+    if every > 1 && (id == 25 || id == 26) {
+        let frame = larp_gpu::frame::current();
+        let stride = u64::from(every);
+        let phase_offset = if id == 26 { stride / 2 } else { 0 };
+        // Initialize both maps before distributing distant work across frames.
+        static READY: AtomicUsize = AtomicUsize::new(0);
+        let bit = 1usize << (id - 25);
+        if READY.fetch_or(bit, Ordering::Relaxed) & bit != 0 && frame % stride != phase_offset {
+            return 1;
+        }
     }
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
