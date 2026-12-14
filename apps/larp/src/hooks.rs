@@ -2223,15 +2223,20 @@ fn keep_finer_band(current: u32, asked: u32, pressure: u32, held: u8) -> bool {
 }
 
 static SET_BAND: AtomicUsize = AtomicUsize::new(0);
-static BAND_HOLDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, (u64, u64, u32)>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+type BandOwners = std::collections::HashMap<usize, (u64, u64, u32)>;
+
+fn band_owners(owner: usize) -> &'static std::sync::Mutex<BandOwners> {
+    static SHARDS: std::sync::LazyLock<[std::sync::Mutex<BandOwners>; 32]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|_| Default::default()));
+    &SHARDS[((owner >> 4) ^ (owner >> 11)) & 31]
+}
 
 fn hold_frames(owner: usize, asked: u32) -> u8 {
     let now = larp_gpu::frame::current();
-    let mut holds = BAND_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
-    if holds.len() >= 4096 && !holds.contains_key(&owner) {
+    let mut holds = band_owners(owner).lock().unwrap_or_else(|e| e.into_inner());
+    if holds.len() >= 256 && !holds.contains_key(&owner) {
         holds.retain(|_, (_, last, _)| now.saturating_sub(*last) <= 8);
-        if holds.len() >= 4096 { return BAND_HOLD_FRAMES }
+        if holds.len() >= 256 { return BAND_HOLD_FRAMES }
     }
     let (start, last, target) = holds.entry(owner).or_insert((now, now, asked));
     if *target != asked || now.saturating_sub(*last) > 8 {
@@ -2243,7 +2248,7 @@ fn hold_frames(owner: usize, asked: u32) -> u8 {
 }
 
 fn forget_hold(owner: usize) {
-    if let Ok(mut holds) = BAND_HOLDS.try_lock() {
+    if let Ok(mut holds) = band_owners(owner).try_lock() {
         holds.remove(&owner);
     }
 }
