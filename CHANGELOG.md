@@ -1,5 +1,12 @@
 # Guinness Launcher
 
+## 0.1.1
+
+- Hold a farther draw distance, stream nearby textures on the finest mip, and keep geometry in VRAM on 14 GiB and larger cards.
+- Update the nearest sun-shadow cascades every frame, soften the shadow filter, and fix square patches of sunlight.
+- Aim for 55 fps by easing back only far draw distance and far shadow updates.
+- Pick the sharpest DLSS preset the installed DLL supports, and update the launcher from GitHub.
+
 ## 0.1.0
 
 - Fixed flickering black squares on sunlit railings, docks and foliage by preserving the shadow flags for each tile.

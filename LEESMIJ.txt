@@ -1,18 +1,19 @@
-Guinness Launcher v0.1
-======================
+Guinness Launcher v0.1.1
+========================
 
 A community build. The base comes from Whiskey and VODKA (GPL-3.0).
-Credits stay with Skuza and VODKA, and Whiskey / frizzynero.
+Credits stay with Skuza and VODKA, and with Whiskey / frizzynero.
 
 Unpacking
 ---------
 Unzip the archive, or use the folder C:\Games\Guinness.
-Keep guinness-launcher.exe, guinness.exe, the shader folder and LICENSE together.
+Keep guinness-launcher.exe, guinness.exe, guinness-updater.exe, the shader folder and LICENSE together.
 
 Starting
 --------
 Start guinness-launcher.exe. It always starts the guinness.exe next to it.
 Point it at your game folder. Runtimes are downloaded the first time.
+If a newer release is on GitHub, the launcher shows an Update button. Settings, saves, logs and the cache stay in place.
 
 Folders
 -------
@@ -25,5 +26,5 @@ Old saves are copied once, not moved.
 
 In the game
 -----------
-F9 shows Guinness v0.1 with the commit and the date.
-F10 is the graphics menu.
+F9 shows Guinness v0.1.1, the DLSS preset, the target frame rate, and the live draw scale.
+F10 is the graphics menu (draw distance, target FPS, shadow update, texture upgrades).

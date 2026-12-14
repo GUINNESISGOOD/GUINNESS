@@ -196,7 +196,7 @@ if ($SkipBuild) {
     if ($updateRepo) {
         Write-Host "Launcher update feed is $updateRepo"
     } else {
-        Write-Host "Launcher updates are off (no WHISKEY_UPDATE_REPO)"
+        Write-Host "Launcher checks GitHub for Guinness updates (no token)."
     }
 
     # guinness-launcher.exe: the web UI, then the Tauri program that embeds it.
@@ -257,7 +257,7 @@ if ($shadowOd.Length -lt 32 -or $shadowOd.LastWriteTimeUtc -lt (Get-Item (Join-P
     throw "Blackwell shadow shader is incomplete, stale or identical to the optimized shader."
 }
 
-$package = 'GuinnessLauncher-v0.1-win64'
+$package = "GuinnessLauncher-v$version-win64"
 $zipName = "$package.zip"
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package
@@ -265,7 +265,7 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('guinness.exe', 'guinness-launcher.exe', 'LICENSE', 'LEESMIJ.txt')
+$rootFiles = @('guinness.exe', 'guinness-launcher.exe', 'guinness-updater.exe', 'LICENSE', 'LEESMIJ.txt')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|opus-COPYING|libdeflate-COPYING)\.txt$'
@@ -323,6 +323,7 @@ try {
     }
     Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'guinness.exe')
     Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'guinness-launcher.exe')
+    Copy-Item -LiteralPath (Join-Path $launcherTargetDir 'release\guinness-updater.exe') -Destination (Join-Path $payload 'guinness-updater.exe')
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
@@ -335,7 +336,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('guinness.exe', 'guinness-launcher.exe') + @($copies.Keys) +
+    $entryNames = @('guinness.exe', 'guinness-launcher.exe', 'guinness-updater.exe') + @($copies.Keys) +
         @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" }) + @("shader-replace/nvidia-od/$shadowName")
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -393,7 +394,7 @@ Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version, bui
 
 $install = 'C:\Games\Guinness'
 New-Item -ItemType Directory -Force -Path $install | Out-Null
-& robocopy $release $install /E /NFL /NDL /NJH /NJS /nc /ns | Out-Null
+& robocopy $release $install /E /R:1 /W:1 /NFL /NDL /NJH /NJS /nc /ns | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "Could not copy the build to $install (robocopy $LASTEXITCODE)." }
 $global:LASTEXITCODE = 0
 Write-Host "Installed to $install"
