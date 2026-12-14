@@ -8854,8 +8854,10 @@ impl Host {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
-        let mut seen: Vec<Seen> = Vec::new();
+        let estimate = ops.len().min(256);
+        let mut seen: Vec<Seen> = Vec::with_capacity(estimate);
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
+        seen_idx.reserve(estimate);
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         let mut gpu_holds = Vec::new();
@@ -8902,10 +8904,10 @@ impl Host {
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                let mut barriers = Vec::new();
+                let mut barriers = Vec::with_capacity(seen.len());
                 let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
-                let mut wave_touched: Vec<usize> = Vec::new();
-                let mut wave_ops: Vec<ResolvedOp> = Vec::new();
+                let mut wave_touched: Vec<usize> = Vec::with_capacity(seen.len());
+                let mut wave_ops: Vec<ResolvedOp> = Vec::with_capacity(estimate);
                 let flush_wave = |seen: &mut [Seen],
                                   wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
                                   wave_touched: &mut Vec<usize>,
