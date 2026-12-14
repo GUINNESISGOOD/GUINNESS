@@ -27,3 +27,8 @@ Steadier frames at 3840x2160 with DLSS Quality, and the same build on a 12 GB la
 - The launcher credits sit on the bottom bar. Updates from GitHub are unchanged.
 
 Credits stay with Skuza, VODKA and frizzynero. GPL-3.0.
+
+## Known issues
+
+- The 1% lows are still poor: frequent hitches can drop the 1% low into single digits.
+- The base frame rate can drop at times, especially when VRAM use goes over the target (memory pressure 2).
