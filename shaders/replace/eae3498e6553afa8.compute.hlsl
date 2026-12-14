@@ -11,7 +11,7 @@
 // Optimizations vs translated DXIL (2,331 IR lines, WaveSize=64 emulated -> ~120 IR lines, native WaveSize=32):
 // - Switches to native [WaveSize(32)] on Ampere SM86 (eliminating Wave64 emulation overhead).
 // - Eliminates 800 serial single-thread LDS stores (25-thread parallel init of 100-byte groupshared histogram).
-// - Eliminates 400-iteration single-thread serial reduction loop (uses WaveActiveBitOr sparse wave ballot + InterlockedAdd).
+// - Eliminates 400-iteration single-thread serial reduction loop (one InterlockedAdd per live tile, not a wave ballot).
 // - Eliminates 25 serial single-thread global UAV stores (25-thread coalesced parallel write).
 // - Eliminates 30-op 64-bit software division/modulo for tile (x, y) coordinates.
 
@@ -155,16 +155,15 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
     GroupMemoryBarrierWithGroupSync();
 
-    // Sparse wave-level ballot reduction: iterate ONLY over bins active in this 32-lane wave.
-    uint waveMask = WaveActiveBitOr(mask);
-    while (waveMask != 0u)
+    // One add per live tile. A wave ballot under-counted classes on NVIDIA
+    // and left squares of sunlight in the shadow (larpcity #4602).
+    // ported from larpcity/larp eab552ed
+    [unroll]
+    for (uint bin = 0u; bin < 25u; bin += 1u)
     {
-        uint bin = firstbitlow(waveMask);
-        waveMask &= waveMask - 1u;
-        uint cnt = WaveActiveCountBits((mask & (1u << bin)) != 0u);
-        if (WaveIsFirstLane())
+        if ((mask & (1u << bin)) != 0u)
         {
-            InterlockedAdd(g_counts[bin], cnt);
+            InterlockedAdd(g_counts[bin], 1u);
         }
     }
 
