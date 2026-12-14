@@ -949,12 +949,6 @@ pub fn pace_line() -> String {
     )
 }
 
-/// Scales un-overridden draw-distance fields (`lod_scale`, `grass_lod`,
-/// and inverse `small_cull_threshold` for `< 1.0`) from their captured base `o.title`,
-/// or restores `o.title` when `scale` is `None`.
-///
-/// # Safety
-/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
 /// Forty texture upgrades a frame unless the menu picked another count.
 ///
 /// # Safety
@@ -969,7 +963,8 @@ unsafe fn default_tex_upgrades(block: *mut u8, opts: &[Opt]) {
 }
 
 unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
-    let _ = scale;
+    let distance = scale.unwrap_or(1.20).clamp(1.0, 2.0);
+    set_draw_distance(distance);
     for o in opts {
         if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
             continue;
@@ -978,8 +973,7 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
             continue;
         };
         let val = match o.def.key {
-            // World draw distance stays at the title's own scale (1.0).
-            "lod_scale" | "small_cull_threshold" => base,
+            "lod_scale" if base.is_finite() && base > 0.0 => base * distance,
             // Trees and grass only. Fixed 1.5, not a menu row.
             "grass_lod" => {
                 if base > 0.0 {
@@ -1016,7 +1010,7 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
-    set_draw_distance(1.0);
+    set_draw_distance(draw_scale_value(&s.opts).unwrap_or(1.20));
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
@@ -1057,8 +1051,8 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
-    // World LOD stays at the title's scale. Grass and trees are fixed at 1.5.
-    unsafe { apply_draw_scale(block, &s.opts, None) };
+    // SAFETY: apply from captured originals, never from a previous multiplier.
+    unsafe { apply_draw_scale(block, &s.opts, draw_scale_value(&s.opts)) };
     // SAFETY: the caller's block, writable. 40 upgrades a frame unless the menu set another.
     unsafe { default_tex_upgrades(block, &s.opts) };
     // SAFETY: the caller's block, writable.
