@@ -728,20 +728,103 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K.
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number).
+/// Unset or `auto` picks the sharpest transformer preset this DLL supports.
 fn preset() -> u32 {
     match std::env::var("LARP_DLSS_PRESET") {
         Ok(v) => {
             let v = v.trim();
+            if v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("default") {
+                return auto_preset();
+            }
             match v.parse::<u32>() {
                 Ok(n) => n,
                 Err(_) => match v.to_ascii_uppercase().as_bytes() {
                     [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_K,
+                    _ => auto_preset(),
                 },
             }
         }
-        Err(_) => PRESET_K,
+        Err(_) => auto_preset(),
+    }
+}
+
+/// Sharpest transformer preset for the quality mode, from the DLL version.
+///
+/// NVIDIA's DLSS programming guide for SDK 310 (DLSS 4.5) lists preset M as
+/// the newest model for Quality, Balanced and DLAA, and preset L for
+/// Performance and Ultra Performance. Older DLLs that predate those models
+/// (file version below 310.4) only have preset K as the transformer default.
+fn auto_preset() -> u32 {
+    let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
+    let quality = if scale < 0.55 { "performance" } else { "quality" };
+    let letter = sharpest_letter(dll_version(), quality);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(preset = letter, "DLSS: auto preset from nvngx_dlss.dll");
+    });
+    u32::from(letter as u8 - b'A') + 1
+}
+
+pub fn active_preset_label() -> String {
+    let manual = std::env::var("LARP_DLSS_PRESET").ok();
+    let auto = manual.as_deref().map(str::trim).is_none_or(|v| {
+        v.is_empty() || v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("default")
+    });
+    let name = preset_name(preset());
+    if auto { format!("{name} (auto)") } else { name }
+}
+
+/// `(major, minor)` of nvngx_dlss.dll, if the file version can be read.
+fn dll_version() -> Option<(u16, u16)> {
+    let dir = std::env::var_os("LARP_DLSS_PATH")?;
+    let path = std::path::PathBuf::from(dir).join("nvngx_dlss.dll");
+    file_version(&path)
+}
+
+fn file_version(path: &std::path::Path) -> Option<(u16, u16)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut ignored = 0u32;
+    let bytes = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&mut ignored)) };
+    if bytes == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; bytes as usize];
+    if unsafe { GetFileVersionInfoW(PCWSTR(wide.as_ptr()), 0, bytes, buf.as_mut_ptr().cast()) }.is_err() {
+        return None;
+    }
+    let mut block = std::ptr::null_mut();
+    let mut len = 0u32;
+    let query: Vec<u16> = "\\".encode_utf16().chain(std::iter::once(0)).collect();
+    if unsafe { VerQueryValueW(buf.as_ptr().cast(), PCWSTR(query.as_ptr()), &mut block, &mut len) }.is_err()
+        || block.is_null()
+        || len < 8
+    {
+        return None;
+    }
+    // VS_FIXEDFILEINFO: dwFileVersionMS at offset 8, dwFileVersionLS at 12.
+    let words = unsafe { std::slice::from_raw_parts(block as *const u32, (len as usize / 4).max(4)) };
+    if words.len() < 4 {
+        return None;
+    }
+    let ms = words[2];
+    Some(((ms >> 16) as u16, (ms & 0xffff) as u16))
+}
+
+/// Letter for `version` (major, minor) and a quality name. See [`auto_preset`].
+pub(crate) fn sharpest_letter(version: Option<(u16, u16)>, quality: &str) -> char {
+    let modern = version.is_some_and(|(major, minor)| major > 310 || (major == 310 && minor >= 4));
+    if !modern {
+        return 'K';
+    }
+    let q = quality.to_ascii_lowercase();
+    if q.contains("perf") {
+        'L'
+    } else {
+        'M'
     }
 }
 
