@@ -1,25 +1,29 @@
 # Guinness v0.1.1
 
-A performance and picture update for 3840x2160 with DLSS Quality. The goal is a steadier 55 fps without frame generation, sharper nearby textures, smoother shadows, and a much longer draw distance.
+Steadier frames at 3840x2160 with DLSS Quality, and the same build on a 12 GB laptop. The previous 95% VRAM target sat on the DXGI budget and trimmed textures that were loaded again a moment later. That showed up as a hitch every half second and a flickering picture.
+
+## Memory
+
+- The VRAM target is 90% of the DXGI budget on every card. Textures use what is left under that line.
+- Trim waits until use is over the target, then frees a small chunk toward the target minus 300 MB. Textures kept in the last two seconds stay. The trim is not a full cache dump on the submit thread.
+- Texture upgrades are 40 a frame with room, 10 under light pressure, and none while the card is over the target. Mips are not loaded ahead of that cap.
+- Beyond about 80 m the streamer does not ask for the finest mip. Anything inside about 30 m still does.
+- Streamed geometry stays tile-mapped unless the card has at least 14 GiB and the DXGI budget is at least 15 GiB. The choice is logged once.
+- Moving shown textures between heaps is off unless F10 **0.1.0 streaming** is on, or `LARP_COMPACT_TEXTURES=1`.
+- Block-compressed textures are left in BC1/BC3/BC4/BC5/BC7. The 5 second log reports format conversion as 0 MB.
 
 ## Picture
 
-- Draw distance defaults to 1.5 and stays there after the game resets it. F10 can set 1.0 to 2.0, and the streamer loads further out to match.
-- Vehicles, characters and anything within about 30 m stay on the finest mip. The streamer may upgrade 40 textures a frame, and textures can use about 95% of the VRAM budget.
-- The nearest sun-shadow cascades update every frame. Shadow quality defaults to ultra when you have not chosen otherwise, and the square sunlight patches in shadows are fixed.
-- DLSS preset defaults to Auto (sharpest): DLSS 4.5 DLLs use preset M for Quality and Balanced, and preset L for Performance. Older DLLs use preset K. You can still pick a letter by hand. F9 shows the preset that is active.
-
-## Speed
-
-- Streamed geometry is stored whole in VRAM on 14 GiB and larger cards, so tile updates do not stall streaming.
-- Mip textures are created on a side thread. The 5 second log line reports how long the mip drain took.
-- Hot render targets stay resident; upload and readback buffers do not.
-- Frames that were already late no longer take an extra Reflex sleep. List translation can use more CPU threads.
-- If the base frame rate stays under the target (default 55) for about two seconds, far draw distance steps down toward 1.0 and then the far shadow cascades update less often. Nearby textures, vehicles, characters and near shadows are not reduced. F9 shows the target and the live scale.
+- Draw distance defaults to 1.25 (F10 still goes from 1.0 to 2.0) and is held after the game resets it.
+- If the base frame rate stays under the target (default 55), or VRAM pressure is 1 or higher, far draw distance steps down toward 1.0. Nearby textures and near shadows are not reduced.
+- Sun shadow quality is the game's own again. Ultra is still in F10. The nearest two cascades still update every frame.
+- The automatic DLSS mip bias is clamped to -0.5. RCAS sharpening defaults to off. Both stay adjustable in F10.
+- DLSS preset stays Auto (sharpest): M or L on a DLSS 4.5 DLL, otherwise K.
 
 ## Launcher
 
-- On startup the launcher checks the public GitHub releases. If a newer tag exists, it shows **Update to vX.Y.Z** and the release notes.
-- The update checks the zip against SHA256SUMS.txt, unpacks to a temporary folder first, and swaps files with guinness-updater.exe. Settings, saves, logs, cache and webview data are left in place. If the swap fails, the old version keeps running.
+- F9 shows used / target / budget and the pressure level. Every 5 seconds the log prints those figures, memory by category, trimmed MB, the longest frame and its cause.
+- F10 **0.1.0 streaming** restores the previous target, cache dumps and heap compaction for comparison.
+- The launcher credits sit on the bottom bar. Updates from GitHub are unchanged.
 
-Credits stay with Skuza and VODKA, and with Whiskey / frizzynero. GPL-3.0.
+Credits stay with Skuza, VODKA and frizzynero. GPL-3.0.

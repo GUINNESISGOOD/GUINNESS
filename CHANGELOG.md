@@ -2,7 +2,7 @@
 
 ## 0.1.1
 
-- Hold a farther draw distance, stream nearby textures on the finest mip, and keep geometry in VRAM on 14 GiB and larger cards.
+- Hold draw distance at 1.25, stream nearby textures on the finest mip, and keep the VRAM target at 90% of the DXGI budget so the card does not trim and reload every frame.
 - Update the nearest sun-shadow cascades every frame, soften the shadow filter, and fix square patches of sunlight.
 - Aim for 55 fps by easing back only far draw distance and far shadow updates.
 - Pick the sharpest DLSS preset the installed DLL supports, and update the launcher from GitHub.
