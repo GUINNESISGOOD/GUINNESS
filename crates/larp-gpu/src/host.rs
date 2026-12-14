@@ -3619,7 +3619,11 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if SCRATCH_ON_CARD[1].load(Ordering::Relaxed).saturating_add(size) > 256 << 20 {
+    // Keep the existing upload fallback available for mandatory scratch.
+    let cap = if crate::cardmem::tight_budget() { 96 << 20 } else { 256 << 20 };
+    if SCRATCH_ON_CARD[1].load(Ordering::Relaxed).saturating_add(size) > cap
+        || !crate::cardmem::may_grow(size)
+    {
         return host.upload_buffer(Pool::Bind, size);
     }
     if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {

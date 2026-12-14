@@ -327,6 +327,12 @@ impl Account {
     }
 }
 
+/// Direct counter for title copies. Avoid taking a complete heap and pool
+/// snapshot on each placement decision.
+pub(crate) fn card_copy_bytes() -> u64 {
+    BYTES[Pool::Copies as usize][Place::Card as usize].load(Ordering::Relaxed)
+}
+
 /// Reads the account: atomics, and D3D12 Memory Allocator's own counts
 /// (`crate::texheap::bytes`, under the allocator's budget lock, which it
 /// writes only when it asks the system for the budget; no lock of the

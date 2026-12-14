@@ -627,9 +627,9 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let copies = crate::hostmem::now().pools[crate::hostmem::Pool::Copies as usize]
-        [crate::hostmem::Place::Card as usize];
-    if copies.saturating_add(bytes) > 400 << 20 {
+    let copies = crate::hostmem::card_copy_bytes();
+    let limit = if tight_budget() { 192 << 20 } else { 400 << 20 };
+    if copies.saturating_add(bytes) > limit {
         return false;
     }
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
