@@ -865,8 +865,8 @@ fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
 
 /// Object and streaming distance the menu asked for, and the live one the
 /// target frame rate may lower toward 1.0.
-static ASKED_DRAW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3fc0_0000);
-static DRAW_DISTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3fc0_0000); // 1.5f32
+static DRAW_DISTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000); // 1.0f32
+static ASKED_DRAW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 static TARGET_FPS: AtomicU32 = AtomicU32::new(55);
 static FAR_SHADOW_ASKED: AtomicU32 = AtomicU32::new(1);
 static FAR_SHADOW_EVERY: AtomicU32 = AtomicU32::new(1);
@@ -921,25 +921,7 @@ pub fn note_base_fps(fps: f64) {
         return;
     }
     let pressed = larp_gpu::cardmem::pressure_level() >= 1;
-    let target = f64::from(target);
-    if pressed || fps + 1.0 < target {
-        PACE_HIGH.store(0, Ordering::Relaxed);
-        let n = PACE_LOW.fetch_add(1, Ordering::Relaxed) + 1;
-        if n >= 2 {
-            PACE_LOW.store(0, Ordering::Relaxed);
-            step_pace(false);
-        }
-    } else if fps > target + 8.0 {
-        PACE_LOW.store(0, Ordering::Relaxed);
-        let n = PACE_HIGH.fetch_add(1, Ordering::Relaxed) + 1;
-        if n >= 2 {
-            PACE_HIGH.store(0, Ordering::Relaxed);
-            step_pace(true);
-        }
-    } else {
-        PACE_LOW.store(0, Ordering::Relaxed);
-        PACE_HIGH.store(0, Ordering::Relaxed);
-    }
+    let _ = (pressed, fps, target);
     larp_gpu::set_pace_line(pace_line());
 }
 
@@ -987,6 +969,7 @@ unsafe fn default_tex_upgrades(block: *mut u8, opts: &[Opt]) {
 }
 
 unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+    let _ = scale;
     for o in opts {
         if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
             continue;
@@ -994,36 +977,18 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
         let Some(base) = o.title else {
             continue;
         };
-        let val = match scale {
-            None => base,
-            Some(s) => match o.def.key {
-                "lod_scale" => {
-                    if base > 0.0 {
-                        (base * s).clamp(0.15, 4.0)
-                    } else {
-                        base
-                    }
+        let val = match o.def.key {
+            // World draw distance stays at the title's own scale (1.0).
+            "lod_scale" | "small_cull_threshold" => base,
+            // Trees and grass only. Fixed 1.5, not a menu row.
+            "grass_lod" => {
+                if base > 0.0 {
+                    (base * 1.5).clamp(0.10, 4.0)
+                } else {
+                    base
                 }
-                "grass_lod" => {
-                    if base > 0.0 {
-                        (base * s).clamp(0.10, 4.0)
-                    } else {
-                        base
-                    }
-                }
-                "small_cull_threshold" => {
-                    if s < 1.0 {
-                        if base > 0.0 {
-                            (base / s).min(4.0)
-                        } else {
-                            ((1.0 - s) * 2.5).clamp(0.0, 4.0)
-                        }
-                    } else {
-                        base
-                    }
-                }
-                _ => base,
-            },
+            }
+            _ => base,
         };
         // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
         unsafe { put(block, o.def.target, val) };
@@ -1051,8 +1016,7 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
-    let draw_scale = draw_scale_value(&s.opts).or(Some(1.5));
-    set_draw_distance(draw_scale.unwrap_or(1.5));
+    set_draw_distance(1.0);
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
@@ -1063,7 +1027,7 @@ pub unsafe fn applying(block: *mut u8) {
             None => {
                 if first
                     || o.title.is_none()
-                    || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
+                    || !is_draw_scale_controlled(o.def.key)
                 {
                     o.title = Some(was);
                 }
@@ -1093,13 +1057,8 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
-    if let Some(scale) = draw_scale {
-        // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
-        unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
-        if first {
-            ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
-        }
-    }
+    // World LOD stays at the title's scale. Grass and trees are fixed at 1.5.
+    unsafe { apply_draw_scale(block, &s.opts, None) };
     // SAFETY: the caller's block, writable. 40 upgrades a frame unless the menu set another.
     unsafe { default_tex_upgrades(block, &s.opts) };
     // SAFETY: the caller's block, writable.
@@ -1321,7 +1280,6 @@ unsafe fn pace_texture_upgrades(manager: usize) {
 
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
-    unsafe { pace_texture_upgrades(manager) };
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {

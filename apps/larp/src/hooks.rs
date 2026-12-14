@@ -153,10 +153,12 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         }
     }
     loop {
+        let wait_started = std::time::Instant::now();
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
             larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
         };
+        larp_gpu::note_fence_us(wait_started.elapsed().as_micros() as u64);
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
@@ -164,7 +166,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         if fence_reached(observed, expected) {
             let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
             let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
-            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
+            if hits == 1 {
                 tracing::info!(
                     fast_hits = FAST_HITS.load(Ordering::Relaxed),
                     spin_hits = SPIN_HITS.load(Ordering::Relaxed),
@@ -1165,6 +1167,11 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
+    // The detour runs on every phase. Leave it off unless a profiler asked,
+    // so the game thread does not pay for it each phase.
+    if !larp_tracy::ON && !std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0") {
+        return;
+    }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
@@ -2147,61 +2154,22 @@ fn stream_lookahead_enabled() -> bool {
 /// the bands out by [`LOOKAHEAD_DISTANCE`] and stop the title coarsening
 /// textures just because the camera is moving.
 fn lookahead_scale(scale: f32) -> f32 {
-    if !stream_lookahead_enabled() {
-        return scale;
-    }
-    let motion = MOTION.load(Ordering::Acquire);
-    if motion == 0 || !scale.is_finite() {
-        return scale;
-    }
-    let pressure = larp_hle::cardmem::pressure_level();
-    // SAFETY: the motion global for this build, laid out as the hook table says.
-    let (speed, _lets, from) = unsafe {
-        (
-            std::ptr::read_unaligned((motion + 0x10) as *const f32),
-            std::ptr::read((motion + 0x1D) as *const u8),
-            std::ptr::read_unaligned((motion + 0x30) as *const f32),
-        )
-    };
-    let driving = speed.is_finite() && from.is_finite() && speed > 0.0 && speed >= from;
-    // Do not write the title's motion-demote flag. Forcing it on made
-    // nearby characters and hair drop a mip while the camera moved.
-    if !driving || pressure >= 2 {
-        return scale;
-    }
-    scale * (1.0 / (LOOKAHEAD_DISTANCE * LOOKAHEAD_DISTANCE))
+    // Driving lookahead loaded finer mips further out and cost frame time.
+    // The title's own scale is the Whiskey behaviour.
+    let _ = scale;
+    scale
 }
 
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    // Vehicles, characters and anything inside about 30 m stay on the finest
-    // mip. `d2` is the title's distance squared.
-    if d2.is_finite() && d2 < 30.0 * 30.0 {
-        return 3;
-    }
-    let metres = d2.sqrt();
-    let dist = larp_hle::settings::draw_distance();
-    let scale = lookahead_scale(scale) / (dist * dist);
     let x = d2 * scale;
-    // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
         0
     } else {
-        // SAFETY: the title's `n` thresholds, as the function it replaces
-        // reads them.
+        // SAFETY: the title's `n` thresholds, as the function it replaces reads them.
         let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
-    let mut band = 3u32.saturating_sub(i as u32);
-    // Farther than the screen can show: do not ask for the finest mips.
-    if metres.is_finite() && !larp_gpu::cardmem::legacy_streaming() && larp_gpu::cardmem::under_pressure() {
-        if metres > 200.0 {
-            band = band.min(1);
-        } else if metres > 80.0 {
-            band = band.min(2);
-        }
-    }
-    // The player's texture detail, or the streaming pressure's thinning by
-    // distance where that asks for more (`larp_hle::cardmem::band_drop`).
+    let band = 3u32.saturating_sub(i as u32);
     band.saturating_sub(larp_hle::cardmem::band_drop(band))
 }
 

@@ -110,7 +110,7 @@ impl Target {
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
-            Target::DrawScale => Some("150%"),
+            Target::DrawScale => Some("100%"),
             Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::TargetFps => Some("55"),
             Target::FarShadowEvery => Some("1"),
