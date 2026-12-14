@@ -48,6 +48,7 @@ pub struct LaunchOptions {
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
+    pub target_fps: u32,
     pub dlss_int8: String,
     pub rt: String,
     pub mip_bias: Option<f32>,
@@ -78,7 +79,8 @@ impl Default for LaunchOptions {
             card_budget: None,
             ultimate_edition: false,
             vice_city_pack: false,
-            dlss_preset: "K".into(),
+            dlss_preset: "auto".into(),
+            target_fps: 55,
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
@@ -206,9 +208,13 @@ impl Config {
         ensure!(
             matches!(
                 options.dlss_preset.as_str(),
-                "default" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A"
+                "auto" | "default" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A"
             ),
             "Choose a supported DLSS preset"
+        );
+        ensure!(
+            options.target_fps == 0 || (30..=240).contains(&options.target_fps),
+            "Choose a target frame rate from 0 (off) or 30 to 240"
         );
         ensure!(
             matches!(

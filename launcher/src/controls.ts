@@ -184,9 +184,16 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dlssPreset',
     label: 'DLSS Render Preset',
-    description: 'Transformer / CNN render preset for DLSS. Layer defaults to Preset K.',
+    description: 'Auto reads nvngx_dlss.dll and picks the sharpest transformer preset for the quality mode (M or L on DLSS 4.5, otherwise K). A letter forces that preset.',
     control: 'select',
-    choices: [['default', 'Default (K)'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+    choices: [['auto', 'Auto (sharpest)'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+  },
+  {
+    key: 'targetFps',
+    label: 'Target FPS',
+    description: 'If the base frame rate stays under this for about two seconds, far draw distance steps down (not below 1.0) and then the far shadow cascades update less often. 0 turns it off. Nearby textures and near shadows stay.',
+    control: 'select',
+    choices: pairChoices('0', '45', '55', '60', '75', '90'),
   },
   {
     key: 'dlssInt8',
@@ -403,6 +410,7 @@ export const upscalingTabFields: string[] = [
   'upscaler',
   'upscaler_mode',
   'dlssPreset',
+  'targetFps',
   'ray_reconstruction',
   'dlssInt8',
   'upscaler_sharpening',

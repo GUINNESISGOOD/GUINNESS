@@ -1147,6 +1147,11 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
+    // Cascades 2 and 3 are the far ones. The two nearest always run.
+    let every = larp_hle::settings::far_shadow_every();
+    if every > 1 && (id == 25 || id == 26) && larp_gpu::frame::current() % u64::from(every) != 0 {
+        return 1;
+    }
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
@@ -1160,11 +1165,6 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    // Also with the card's time summed (`LARP_CARD_TIMES`), which reports
-    // it by phase.
-    if !larp_tracy::ON && !std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0") {
-        return;
-    }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!("hook: none for this build (render phases): {WITHOUT}");

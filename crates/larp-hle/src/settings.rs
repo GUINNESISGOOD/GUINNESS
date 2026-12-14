@@ -265,6 +265,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::DrawScale => parse_scale_env(&text, 0.20, 2.0),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
+        Target::TargetFps => text.trim().parse::<u32>().ok().filter(|n| *n == 0 || (30..=240).contains(n)).map(|n| f64::from(n)),
+        Target::FarShadowEvery => match text.trim() {
+            "1" | "2" | "4" => text.trim().parse().ok(),
+            _ => None,
+        },
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -318,6 +323,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
+        Target::TargetFps => set_target_fps(value.unwrap_or(55.0) as u32),
+        Target::FarShadowEvery => set_far_shadow_asked(value.unwrap_or(1.0) as u32),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -343,6 +350,8 @@ fn ours_status(target: Target) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::TargetFps
+        | Target::FarShadowEvery
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -487,6 +496,7 @@ pub fn load(path: PathBuf) {
         o.running = o.wanted;
         ours(o.def.target, o.written());
     }
+    larp_gpu::on_base_fps(note_base_fps);
     let set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())
@@ -787,7 +797,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => None,
+            | Target::PanelScale
+            | Target::TargetFps
+            | Target::FarShadowEvery => None,
         }
     }
 }
@@ -825,7 +837,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => {}
+            | Target::PanelScale
+            | Target::TargetFps
+            | Target::FarShadowEvery => {}
         }
     }
 }
@@ -840,8 +854,15 @@ fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
         .and_then(Opt::written)
 }
 
-/// Object and streaming distance multiplier. 1.5 until F10 sets another.
+/// Object and streaming distance the menu asked for, and the live one the
+/// target frame rate may lower toward 1.0.
+static ASKED_DRAW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3fc0_0000);
 static DRAW_DISTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3fc0_0000); // 1.5f32
+static TARGET_FPS: AtomicU32 = AtomicU32::new(55);
+static FAR_SHADOW_ASKED: AtomicU32 = AtomicU32::new(1);
+static FAR_SHADOW_EVERY: AtomicU32 = AtomicU32::new(1);
+static PACE_LOW: AtomicU32 = AtomicU32::new(0);
+static PACE_HIGH: AtomicU32 = AtomicU32::new(0);
 
 pub fn draw_distance() -> f32 {
     f32::from_bits(DRAW_DISTANCE.load(std::sync::atomic::Ordering::Relaxed)).clamp(1.0, 2.0)
@@ -849,7 +870,99 @@ pub fn draw_distance() -> f32 {
 
 fn set_draw_distance(scale: f64) {
     let scale = (scale as f32).clamp(1.0, 2.0);
-    DRAW_DISTANCE.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    let bits = scale.to_bits();
+    let prev = ASKED_DRAW.swap(bits, std::sync::atomic::Ordering::Relaxed);
+    if prev != bits {
+        DRAW_DISTANCE.store(bits, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn set_target_fps(fps: u32) {
+    TARGET_FPS.store(fps, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn target_fps() -> u32 {
+    TARGET_FPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_far_shadow_asked(every: u32) {
+    let every = match every {
+        2 => 2,
+        4 => 4,
+        _ => 1,
+    };
+    let prev = FAR_SHADOW_ASKED.swap(every, std::sync::atomic::Ordering::Relaxed);
+    if prev != every {
+        FAR_SHADOW_EVERY.store(every, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn far_shadow_every() -> u32 {
+    FAR_SHADOW_EVERY.load(std::sync::atomic::Ordering::Relaxed).clamp(1, 4)
+}
+
+/// One second of the base frame rate. Steps far draw distance, then far
+/// shadow updates, when the rate stays under the target.
+pub fn note_base_fps(fps: f64) {
+    let target = target_fps();
+    if target == 0 || !fps.is_finite() {
+        PACE_LOW.store(0, Ordering::Relaxed);
+        PACE_HIGH.store(0, Ordering::Relaxed);
+        larp_gpu::set_pace_line(pace_line());
+        return;
+    }
+    let target = f64::from(target);
+    if fps + 1.0 < target {
+        PACE_HIGH.store(0, Ordering::Relaxed);
+        let n = PACE_LOW.fetch_add(1, Ordering::Relaxed) + 1;
+        if n >= 2 {
+            PACE_LOW.store(0, Ordering::Relaxed);
+            step_pace(false);
+        }
+    } else if fps > target + 8.0 {
+        PACE_LOW.store(0, Ordering::Relaxed);
+        let n = PACE_HIGH.fetch_add(1, Ordering::Relaxed) + 1;
+        if n >= 2 {
+            PACE_HIGH.store(0, Ordering::Relaxed);
+            step_pace(true);
+        }
+    } else {
+        PACE_LOW.store(0, Ordering::Relaxed);
+        PACE_HIGH.store(0, Ordering::Relaxed);
+    }
+    larp_gpu::set_pace_line(pace_line());
+}
+
+fn step_pace(up: bool) {
+    let asked = f32::from_bits(ASKED_DRAW.load(Ordering::Relaxed)).clamp(1.0, 2.0);
+    let live = draw_distance();
+    let every = far_shadow_every();
+    let floor = FAR_SHADOW_ASKED.load(Ordering::Relaxed).clamp(1, 4);
+    if up {
+        if every > floor {
+            let next = if every >= 4 { 2 } else { floor };
+            FAR_SHADOW_EVERY.store(next.max(floor), Ordering::Relaxed);
+        } else if live + 0.02 < asked {
+            let next = (live + 0.05).min(asked);
+            DRAW_DISTANCE.store(next.to_bits(), Ordering::Relaxed);
+        }
+    } else if live > 1.02 {
+        let next = (live - 0.05).max(1.0);
+        DRAW_DISTANCE.store(next.to_bits(), Ordering::Relaxed);
+    } else if every < 4 {
+        let next = if every < 2 { 2 } else { 4 };
+        FAR_SHADOW_EVERY.store(next, Ordering::Relaxed);
+    }
+    larp_gpu::set_pace_line(pace_line());
+}
+
+pub fn pace_line() -> String {
+    format!(
+        "target {} fps, draw {:.2}, far shadows 1/{}",
+        target_fps(),
+        draw_distance(),
+        far_shadow_every()
+    )
 }
 
 /// Scales un-overridden draw-distance fields (`lod_scale`, `grass_lod`,
@@ -867,6 +980,12 @@ unsafe fn default_tex_upgrades(block: *mut u8, opts: &[Opt]) {
         if o.def.key == "max_tex_upgrades_per_frame" && o.written().is_none() {
             // SAFETY: the caller's block.
             unsafe { put(block, o.def.target, 40.0) };
+        }
+        if matches!(o.def.key, "directional_shadow_quality" | "shadow_soft_shadows" | "local_shadow_quality")
+            && o.written().is_none()
+        {
+            // SAFETY: the caller's block. Ultra when the menu has not chosen.
+            unsafe { put(block, o.def.target, 3.0) };
         }
     }
 }

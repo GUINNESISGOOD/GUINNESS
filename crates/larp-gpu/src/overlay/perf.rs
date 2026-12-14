@@ -791,10 +791,10 @@ mod sampler {
             let mut rows = vec![Row { band: Band::Head, spans: head }];
             rows.push(Row {
                 band: Band::Plain,
-                spans: vec![span(0, "Guinness v0.1", Tone::Dim)],
+                spans: vec![span(0, "Guinness v0.1.1", Tone::Dim)],
             });
             let banner = crate::overlay::build_banner();
-            let detail = banner.strip_prefix("Guinness v0.1 ").unwrap_or("");
+            let detail = banner.strip_prefix("Guinness v0.1.1 ").unwrap_or("");
             if !detail.is_empty() {
                 rows.push(Row {
                     band: Band::Plain,
@@ -804,6 +804,7 @@ mod sampler {
             if let Some([rw, rh, ow, oh]) = crate::dlss::dispatch_sizes() {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
+            rows.push(line("DLSS", crate::dlss::active_preset_label(), Tone::Value));
             if Size::of(self.toggles) == Size::Simple {
                 if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
                     rows.push(line("1% low", rate_and_time(one), Tone::Value));
@@ -812,6 +813,7 @@ mod sampler {
                 } else {
                     rows.push(line("1% low", "-", Tone::Dim));
                 }
+                rows.push(line("Pace", larp_gpu::pace_line(), Tone::Value));
                 rows.push(Row { band: Band::Bars(frametime_bars(&self.times)), spans: Vec::new() });
                 return Panel { columns: COLUMNS, rows };
             }

@@ -80,6 +80,10 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// Base frame rate to hold. 0 leaves draw distance and far shadows alone.
+    TargetFps,
+    /// How many frames between updates of the two farthest sun-shadow cascades.
+    FarShadowEvery,
 }
 
 impl Target {
@@ -106,6 +110,8 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::DrawScale => Some("150%"),
             Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::TargetFps => Some("55"),
+            Target::FarShadowEvery => Some("1"),
         }
     }
 
@@ -131,7 +137,9 @@ impl Target {
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => false,
+            | Target::PanelScale
+            | Target::TargetFps
+            | Target::FarShadowEvery => false,
         }
     }
 }
@@ -774,6 +782,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: PANEL_SCALES,
         when: When::Now,
         env: Some("LARP_PANEL_SCALE"),
+    },
+    Setting {
+        key: "target_fps",
+        page: Page::Picture,
+        label: "Target FPS",
+        about: "If the base frame rate stays under this for about two seconds, far draw distance steps down toward 1.0 and then the far sun-shadow cascades update less often. Nearby textures and near shadows stay. 0 turns it off.",
+        target: Target::TargetFps,
+        choices: &[c("0", 0.0), c("45", 45.0), c("55", 55.0), c("60", 60.0), c("75", 75.0), c("90", 90.0)],
+        when: When::Now,
+        env: Some("LARP_TARGET_FPS"),
+    },
+    Setting {
+        key: "far_shadow_every",
+        page: Page::Picture,
+        label: "Far shadow update",
+        about: "The two nearest sun-shadow cascades update every frame. This is how many frames pass between updates of the two farthest cascades. The target frame rate may step it up, never below this choice.",
+        target: Target::FarShadowEvery,
+        choices: &[c("1", 1.0), c("2", 2.0), c("4", 4.0)],
+        when: When::Now,
+        env: Some("LARP_FAR_SHADOW_EVERY"),
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
