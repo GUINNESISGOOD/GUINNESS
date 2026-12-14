@@ -1,33 +1,25 @@
-# Guinness v0.2.2
+# Guinness v0.2.3
 
-This release focuses on frame pacing, shader translation and texture streaming. Resolution, filtering and sharpening settings are unchanged.
+This hotfix targets frame-time spikes during texture streaming and a crash reported on an RTX 5080. Graphics settings and the launcher interface are unchanged.
 
-Download **GuinnessLauncher-v0.2.2-win64.zip** and extract the complete package. Keep the launcher, engine and shader files together. The first launch may rebuild the shader cache.
+Download **GuinnessLauncher-v0.2.3-win64.zip** and extract the complete package. Shader translations may rebuild on the first launch.
 
 ## Changes by commit
 
-### Rendering and shaders
+### 6f88d6e - NVIDIA shader compatibility
 
-- `bcaed4a` Prioritize command lists blocking submission and limit cached lists to 48 per queue type.
-- `e6f42f3` Keep five render-recording workers while async compute is active, even if a higher worker count is requested.
-- `6d3f2fa` Disable binding promotion for two NVIDIA sun-tile shaders to address incorrect lighting tiles.
-- `db5b6f8` Synchronize descriptor updates with the cleanup of idle views.
-- `cd5081d` Invalidate cached buffer snapshots when the GPU writes to the same memory.
-- `3e8b132` Restore compiler settings when a shader translation fails.
-- `94cdeab` Combine up to four adjacent shader reads when address arithmetic and view offsets permit it.
+NVIDIA GPUs now use individual reads for scalar shader buffer loads. This disables the grouped reads introduced in v0.2.2 on those GPUs while we investigate a driver crash during command recording. The crash dump did not identify a specific shader.
 
-### Texture loading and memory
+### c162a1e - Frame pacing and diagnostics
 
-- `943c583` Decode compressed textures with fast-bcpack and handle legacy control data.
-- `dcbf93e` Keep mip updates in submission order instead of splitting them after 24 copies. Batch GPU conversions when their output ranges are separate.
-- `d926d66` Reuse storage buffers and combine writes to the decoded texture cache.
-- `ef7d51d` Allow up to three seconds for submitted reads and CPU texture conversion before the first world tick. GPU uploads and ongoing streaming can still continue during play.
-- `ee33e43` Start private GPU constant buffers at 256 KiB and retain at most 32 MiB of idle buffers.
-- `b4be61d` Reduce optional on-card allocations on smaller VRAM budgets.
-- `0ff53df` Reassess texture upgrade limits as memory pressure changes.
+- Reduce new texture upgrades in steps as VRAM headroom shrinks. Account for texture heap growth between memory samples.
+- If mip processing takes at least 3 ms in a frame, halve the adaptive limit down to a floor of four. At 8 ms, set it to four immediately. After four consecutive frames below 1.5 ms, raise it by two, up to 40. Memory pressure can impose a lower limit.
+- Add `mip_ms` and `stream_limit` to hitch logs. Report the dominant recorded interval instead of prioritizing even a brief wait for command translation.
 
-Selected changes are adapted from [VODKA v0.7.3](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3).
+### d491340 - Parallel texture creation
+
+Under memory pressure, use existing worker threads when at least 16 required textures are pending, down from 64. Keep GPU copy order intact. The normal threshold remains 64.
 
 ## Validation
 
-Build only. Gameplay, frame rates, texture stability and performance on 8 GB cards have not been verified for this release.
+Build only. The crash workaround and its effect on frame rates and 1% lows still need in-game verification.

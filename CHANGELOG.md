@@ -1,5 +1,11 @@
 # Guinness Launcher
 
+## 0.2.3
+
+- Keep scalar shader buffer reads on NVIDIA while investigating a driver crash during command recording.
+- Adjust texture upgrades to available VRAM and recent texture processing time. Restore throughput gradually after a spike.
+- Start parallel texture creation at 16 pending textures under memory pressure. Include mip processing time and the adaptive limit in hitch logs.
+
 ## 0.2.2
 
 - Keep five recording workers when async compute is active, including when a launcher requests more. Prioritize command lists that block submission and limit cached lists to 48 per queue type.
