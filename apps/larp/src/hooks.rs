@@ -2178,6 +2178,7 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
     if d2.is_finite() && d2 < 30.0 * 30.0 {
         return 3;
     }
+    let metres = d2.sqrt();
     let dist = larp_hle::settings::draw_distance();
     let scale = lookahead_scale(scale) / (dist * dist);
     let x = d2 * scale;
@@ -2190,7 +2191,15 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
-    let band = 3u32.saturating_sub(i as u32);
+    let mut band = 3u32.saturating_sub(i as u32);
+    // Farther than the screen can show: do not ask for the finest mips.
+    if metres.is_finite() && !larp_gpu::cardmem::legacy_streaming() {
+        if metres > 200.0 {
+            band = band.min(1);
+        } else if metres > 80.0 {
+            band = band.min(2);
+        }
+    }
     // The player's texture detail, or the streaming pressure's thinning by
     // distance where that asks for more (`larp_hle::cardmem::band_drop`).
     band.saturating_sub(larp_hle::cardmem::band_drop(band))
