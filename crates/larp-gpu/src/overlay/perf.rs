@@ -813,7 +813,7 @@ mod sampler {
                 } else {
                     rows.push(line("1% low", "-", Tone::Dim));
                 }
-                rows.push(line("Pace", larp_gpu::pace_line(), Tone::Value));
+                rows.push(line("Pace", crate::pace_line(), Tone::Value));
                 rows.push(Row { band: Band::Bars(frametime_bars(&self.times)), spans: Vec::new() });
                 return Panel { columns: COLUMNS, rows };
             }

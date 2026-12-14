@@ -761,7 +761,7 @@ fn auto_preset() -> u32 {
     let letter = sharpest_letter(dll_version(), quality);
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
-        tracing::info!(preset = letter, "DLSS: auto preset from nvngx_dlss.dll");
+        tracing::info!(preset = %letter, "DLSS: auto preset from nvngx_dlss.dll");
     });
     u32::from(letter as u8 - b'A') + 1
 }
@@ -783,35 +783,11 @@ fn dll_version() -> Option<(u16, u16)> {
 }
 
 fn file_version(path: &std::path::Path) -> Option<(u16, u16)> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let mut ignored = 0u32;
-    let bytes = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&mut ignored)) };
-    if bytes == 0 {
-        return None;
-    }
-    let mut buf = vec![0u8; bytes as usize];
-    if unsafe { GetFileVersionInfoW(PCWSTR(wide.as_ptr()), 0, bytes, buf.as_mut_ptr().cast()) }.is_err() {
-        return None;
-    }
-    let mut block = std::ptr::null_mut();
-    let mut len = 0u32;
-    let query: Vec<u16> = "\\".encode_utf16().chain(std::iter::once(0)).collect();
-    if unsafe { VerQueryValueW(buf.as_ptr().cast(), PCWSTR(query.as_ptr()), &mut block, &mut len) }.is_err()
-        || block.is_null()
-        || len < 8
-    {
-        return None;
-    }
-    // VS_FIXEDFILEINFO: dwFileVersionMS at offset 8, dwFileVersionLS at 12.
-    let words = unsafe { std::slice::from_raw_parts(block as *const u32, (len as usize / 4).max(4)) };
-    if words.len() < 4 {
-        return None;
-    }
-    let ms = words[2];
-    Some(((ms >> 16) as u16, (ms & 0xffff) as u16))
+    let bytes = std::fs::read(path).ok()?;
+    let sig = 0xFEEF04BDu32.to_le_bytes();
+    let pos = bytes.windows(4).position(|word| word == sig)?;
+    let ms = u32::from_le_bytes(bytes.get(pos + 8..pos + 12)?.try_into().ok()?);
+    Some(((ms >> 16) as u16, ms as u16))
 }
 
 /// Letter for `version` (major, minor) and a quality name. See [`auto_preset`].

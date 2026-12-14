@@ -1782,6 +1782,7 @@ pub(crate) const HITCH_PSO_WAIT: usize = 9;
 static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 /// Microseconds between the last two presents. Reflex skips its sleep when this is already late.
 static LAST_FRAME_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ON_BASE_FPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) fn last_frame_us() -> u32 {
     LAST_FRAME_US.load(std::sync::atomic::Ordering::Relaxed)
@@ -16903,7 +16904,7 @@ impl Host {
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                        crate::residency_priority::set_resource(device, buffer, crate::residency_priority::Priority::Elevated);
+                        crate::residency_priority::set_resource(&device, buffer, crate::residency_priority::Priority::Elevated);
                         note_buffer("unordered access", buffer, size);
                     }
                 })

@@ -54,7 +54,7 @@ fn install(zip: &Path, dest: &Path, staging: &Path) -> io::Result<()> {
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| io::Error::other(e))?;
         let name = entry.enclosed_name().ok_or_else(|| io::Error::other("bad zip path"))?;
-        if kept(name) {
+        if kept(&name) {
             continue;
         }
         let out = staging.join(name);
