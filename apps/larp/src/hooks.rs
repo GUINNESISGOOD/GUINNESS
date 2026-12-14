@@ -2179,7 +2179,11 @@ fn lookahead_scale(scale: f32) -> f32 {
                 extra = ((speed / threshold).clamp(0.0, 1.0) * 1000.0) as u64;
             }
         }
-        DISTANCE.store(extra, Ordering::Relaxed);
+        // Avoid moving every band boundary at once on a speed or budget change.
+        let old = DISTANCE.load(Ordering::Relaxed);
+        let down = if larp_gpu::cardmem::pressure_level() >= 2 { 200 } else { 35 };
+        let next = extra.clamp(old.saturating_sub(down), old + 50);
+        DISTANCE.store(next, Ordering::Relaxed);
     }
     let radius = 1.0 + (LOOKAHEAD_DISTANCE - 1.0) * DISTANCE.load(Ordering::Relaxed) as f32 * 0.001;
     scale / (radius * radius)
