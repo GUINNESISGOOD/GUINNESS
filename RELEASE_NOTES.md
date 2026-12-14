@@ -1,4 +1,9 @@
-# Guinness v0.2.0
+# Guinness v0.2.1
+
+## Performance and frame pacing
+
+- Keep the game's built-in five render-recording workers by default. This preserves the game's async-compute queue and avoids running eight game workers alongside eight high-priority translator workers on 16-thread CPUs.
+- Explicit worker settings still take precedence. Extra recording workers remain available when async compute is disabled.
 
 ## Stability and memory
 

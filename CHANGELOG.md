@@ -1,5 +1,10 @@
 # Guinness Launcher
 
+## 0.2.1
+
+- Keep the title's built-in five render-recording workers by default so its async-compute queue can stay active.
+- Avoid adding three game workers alongside eight high-priority translator workers on 16-thread CPUs. Explicit worker settings still take precedence; extra workers remain available when async compute is disabled.
+
 ## 0.2.0
 
 - Remove the 4 MiB direct-slab allocator and restore the established uploaded-buffer allocation path.
