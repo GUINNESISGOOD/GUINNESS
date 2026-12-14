@@ -1,5 +1,11 @@
 # Guinness Launcher
 
+## 0.2.4
+
+- Transition depth and motion textures for frame generation using the current command list layouts. Clear previous camera motion on DLSS-G history resets.
+- Avoid stacking automatic negative mip bias on top of existing compensation. Apply 16x filtering to eligible trilinear samplers even when their maximum was already set to 16.
+- Limit sharpened highlights and dark edges to the local color range.
+
 ## 0.2.3
 
 - Keep scalar shader buffer reads on NVIDIA while investigating a driver crash during command recording.

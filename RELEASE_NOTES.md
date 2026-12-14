@@ -1,25 +1,26 @@
-# Guinness v0.2.3
+# Guinness v0.2.4
 
-This hotfix targets frame-time spikes during texture streaming and a crash reported on an RTX 5080. Graphics settings and the launcher interface are unchanged.
+This release targets shimmer on road surfaces and lower-screen distortion during frame generation. Render resolution and the selected sharpening strength are unchanged.
 
-Download **GuinnessLauncher-v0.2.3-win64.zip** and extract the complete package. Shader translations may rebuild on the first launch.
+Download **GuinnessLauncher-v0.2.4-win64.zip** and extract the complete package.
 
 ## Changes by commit
 
-### 6f88d6e - NVIDIA shader compatibility
+### b380b55 - Frame generation inputs
 
-NVIDIA GPUs now use individual reads for scalar shader buffer loads. This disables the grouped reads introduced in v0.2.2 on those GPUs while we investigate a driver crash during command recording. The crash dump did not identify a specific shader.
+- Read the current layout of each depth and motion-vector subresource. Transition it for copying where required and restore its previous layout afterward.
+- Skip incomplete frame inputs when a layout cannot be resolved. Use the current camera for both transforms when DLSS-G resets its history.
+- Adapted from [VODKA v0.7.3](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3).
 
-### c162a1e - Frame pacing and diagnostics
+### c755eaf - Surface filtering
 
-- Reduce new texture upgrades in steps as VRAM headroom shrinks. Account for texture heap growth between memory samples.
-- If mip processing takes at least 3 ms in a frame, halve the adaptive limit down to a floor of four. At 8 ms, set it to four immediately. After four consecutive frames below 1.5 ms, raise it by two, up to 40. Memory pressure can impose a lower limit.
-- Add `mip_ms` and `stream_limit` to hitch logs. Report the dominant recorded interval instead of prioritizing even a brief wait for command translation.
+- In auto-soft mode, apply only the missing part of the upscaling bias to samplers that already request a negative mip bias. Explicit numeric offsets remain additive.
+- Select anisotropic filtering for eligible trilinear samplers even when their maximum anisotropy field already reads 16.
 
-### d491340 - Parallel texture creation
+### d6f934a - Sharpening
 
-Under memory pressure, use existing worker threads when at least 16 required textures are pending, down from 64. Keep GPU copy order intact. The normal threshold remains 64.
+- Keep RCAS and CAS output within the color range of the center pixel and its four nearest neighbors to limit bright and dark overshoot on moving surfaces.
 
 ## Validation
 
-Build only. The crash workaround and its effect on frame rates and 1% lows still need in-game verification.
+Build only. In-game image quality, frame generation and performance remain unverified. No FPS gain is claimed.
