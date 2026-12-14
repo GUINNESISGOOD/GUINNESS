@@ -2418,7 +2418,12 @@ fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool
 
 fn compact(m: &mut Mips, sparse: &[u64]) {
     let Some(host) = crate::host::host() else { return };
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    // Preserve allocator order without scanning every sparse heap per texture.
+    let mut ranks = crate::host::FastMap::default();
+    for (index, &heap) in sparse.iter().enumerate() {
+        ranks.entry(heap).or_insert(index);
+    }
+    let rank = |heap: u64| ranks.get(&heap).copied();
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
     let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
