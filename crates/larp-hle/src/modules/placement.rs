@@ -732,8 +732,9 @@ fn title_priority_max() -> Option<i32> {
 }
 
 /// A floor for title thread priorities (`LARP_TITLE_PRIORITY_MIN`).
-/// Unset keeps them at least normal (0), so idle title workers do not sit
-/// under the driver. `0` or `off` leaves the title's own priority.
+/// Unset leaves the title's own priority. A number raises idle title
+/// threads to that floor. Raising every idle thread made long frames
+/// more likely, so the floor is off unless asked for.
 fn title_priority_min() -> Option<i32> {
     static MIN: OnceLock<Option<i32>> = OnceLock::new();
     *MIN.get_or_init(|| match std::env::var("LARP_TITLE_PRIORITY_MIN") {
@@ -746,7 +747,10 @@ fn title_priority_min() -> Option<i32> {
             tracing::info!(min_priority = v, "title thread priority floor");
             v
         }),
-        Err(_) => Some(0),
+        Err(_) => {
+            tracing::info!("title thread priority floor off (set LARP_TITLE_PRIORITY_MIN to a number to raise idle title threads)");
+            None
+        }
     })
 }
 
