@@ -258,9 +258,13 @@ pub fn texture_upgrade_cap() -> u32 {
 /// Require a current budget sample and keep at least 64 MiB below the
 /// stricter of the configured target and 90% of the DXGI budget.
 pub(crate) fn may_make_mip_ahead() -> bool {
-    let Some(f) = figures() else { return false };
+    let (Some(f), sampled) = look() else { return false };
+    if pressure_level() >= 2 { return false }
     let target = f.target().min(f.budget.saturating_mul(90) / 100);
-    f.used.saturating_add(64 << 20) <= target && pressure_level() < 2
+    let Some(heaps) = crate::texheap::bytes() else { return false };
+    let growth = heaps[0].saturating_sub(sampled);
+    let reserve = crate::texheap::block().max(64 << 20);
+    f.used.saturating_add(growth).saturating_add(reserve) <= target
 }
 
 pub fn under_pressure() -> bool {
