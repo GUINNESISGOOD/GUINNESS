@@ -1311,8 +1311,10 @@ pub fn landed(into: Destination, ok: bool) {
 /// The drain still resolves every reference and owns the command order.
 /// Adapted from larpcity/larp#5698, including VODKA's GPU detile ops.
 pub(crate) fn prepare_burst(ops: &[Op]) {
-    const MIN_BATCH: usize = 64;
-    if ops.len() < MIN_BATCH {
+    // When ahead creation stops, even medium batches otherwise fall
+    // entirely on the submitting thread. Only parallelize required work.
+    let min_batch = if crate::cardmem::under_pressure() { 16 } else { 64 };
+    if ops.len() < min_batch {
         return;
     }
     let mut seen = crate::host::FastSet::default();
@@ -1332,7 +1334,7 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
             Op::Shows { hosted, .. } => note(hosted),
         }
     }
-    if pending.len() < MIN_BATCH {
+    if pending.len() < min_batch {
         return;
     }
 
