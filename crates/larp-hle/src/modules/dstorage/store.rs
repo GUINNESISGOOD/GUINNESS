@@ -769,6 +769,8 @@ impl ReadHit {
 struct WarmBlocks {
     entries: std::collections::HashMap<Key, (Box<str>, std::sync::Arc<[u8]>)>,
     order: std::collections::VecDeque<Key>,
+    recent: std::collections::HashSet<Key>,
+    history: std::collections::VecDeque<Key>,
     size: usize,
 }
 
@@ -780,6 +782,18 @@ fn warm_blocks() -> &'static std::sync::Mutex<WarmBlocks> {
 impl Wanted<'_> {
     fn remember(&self, bytes: &[u8], limit: usize) {
         if !(16384..=4 << 20).contains(&bytes.len()) || bytes.len() > limit { return }
+        // Avoid copying one-pass scenery into the warm set.
+        {
+            let Ok(mut cache) = warm_blocks().try_lock() else { return };
+            if cache.entries.contains_key(&self.key) { return }
+            if cache.recent.insert(self.key) {
+                cache.history.push_back(self.key);
+                if cache.history.len() > 4096 {
+                    if let Some(key) = cache.history.pop_front() { cache.recent.remove(&key); }
+                }
+                return;
+            }
+        }
         let data = std::sync::Arc::<[u8]>::from(bytes);
         let Ok(mut cache) = warm_blocks().try_lock() else { return };
         if cache.entries.contains_key(&self.key) { return }
