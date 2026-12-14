@@ -1245,6 +1245,15 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    // Only the first world tick waits for submitted reads and their CPU
+    // conversions. Never wait here for GPU work driven by a later frame.
+    static INITIAL_LOAD: std::sync::Once = std::sync::Once::new();
+    INITIAL_LOAD.call_once(|| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        if !larp_hle::modules::dstorage::finish_loading(deadline) || !larp_gpu::mips::finish_loading(deadline) {
+            tracing::warn!("Initial texture work still pending after the loading deadline");
+        }
+    });
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
