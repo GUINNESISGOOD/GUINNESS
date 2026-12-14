@@ -1777,6 +1777,17 @@ fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
 }
 
 /// Streamline's frame generation off, its resources kept.
+fn retire_streamline_guides(side: &mut Presenting) {
+    *held(&SL_WARPED) = None;
+    for slot in held(&HUDLESS_PAIR).iter_mut() {
+        if let Some((color, _, _)) = slot.take() { side.retire(Box::new(color)); }
+    }
+    if let Some(previous) = held(&LAST_GUIDES).take() {
+        side.retire(Box::new(previous));
+    }
+    side.reap();
+}
+
 fn streamline_off() {
     crate::streamline::dlssg(false, 1);
     SL_PRESENTS.store(0, Relaxed);
@@ -1784,7 +1795,7 @@ fn streamline_off() {
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
     if let Some(side) = held(&SL_SIDE).as_mut() {
-        side.reap();
+        retire_streamline_guides(side);
     }
     forget_inputs();
     *held(&SL_EARLIER) = None;
@@ -2231,8 +2242,9 @@ pub(crate) fn before_resize() {
         crate::streamline::resizing();
         SL_PRESENTS.store(0, Relaxed);
         *held(&SL_EARLIER) = None;
-        if let Some(p) = held(&SL_SIDE).as_ref() {
+        if let Some(p) = held(&SL_SIDE).as_mut() {
             p.wait();
+            retire_streamline_guides(p);
         }
     }
     let mut presenting = held(&PRESENTING);
