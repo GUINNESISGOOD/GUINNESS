@@ -974,10 +974,12 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
         };
         let val = match o.def.key {
             "lod_scale" if base.is_finite() && base > 0.0 => base * distance,
-            // Trees and grass only. Fixed 1.5, not a menu row.
+            // Reduce the apparent-size cutoff as the viewing radius increases.
+            "small_cull_threshold" if base.is_finite() && base > 0.0 => base / distance,
+            // Preserve the established foliage range when extending the world.
             "grass_lod" => {
                 if base > 0.0 {
-                    (base * 1.5).clamp(0.10, 4.0)
+                    (base * distance.max(1.5)).clamp(0.10, 4.0)
                 } else {
                     base
                 }
