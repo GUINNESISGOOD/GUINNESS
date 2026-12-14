@@ -1,5 +1,12 @@
 # Guinness Launcher
 
+## 0.3.0
+
+- Synchronize DLSS-G presentation on supported displays by default. Keep consecutive color guides separate and reset history on camera cuts and layout changes.
+- Reuse frequently requested BCPack data in RAM and shorten retention of released textures under VRAM pressure.
+- Extend default world detail distance by 20% and ease speed-dependent texture prefetching. Stagger distant shadow work when updates are spaced apart.
+- Reduce allocation and scheduling overhead during texture bursts. Record base frame rates and slow-frame averages separately from generated frames.
+
 ## 0.2.4
 
 - Transition depth and motion textures for frame generation using the current command list layouts. Clear previous camera motion on DLSS-G history resets.
