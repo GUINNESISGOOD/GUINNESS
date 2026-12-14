@@ -1789,12 +1789,14 @@ fn streamline_off() {
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
 }
 
-/// The HUD-less picture for Streamline where the title's picture is
-/// stretched to the window: a render target of the window's size and
-/// format, in [`PICTURE_REST`] between uses, made again when either changes.
-fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-    static MADE: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
-    let mut made = held(&MADE);
+type HudlessSlot = Option<(ID3D12Resource, [u32; 2], i32)>;
+static HUDLESS_PAIR: Mutex<[HudlessSlot; 2]> = Mutex::new([None, None]);
+
+/// Keep consecutive color guides distinct, including native-size copies.
+fn sl_color(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    let mut slots = held(&HUDLESS_PAIR);
+    slots.swap(0, 1);
+    let made = &mut slots[0];
     if let Some((t, w, f)) = made.as_ref()
         && *w == window
         && *f == format.0
@@ -1972,13 +1974,10 @@ fn streamline_frame(
     // before its interface planes and our panel go over it (a copy where it
     // has the window's size, drawn stretched where not). With it DLSS-G
     // leaves the interface and the panel out of what it moves.
-    // Streamline only reads the HUD-less tag. A render target can also
-    // receive CopyResource, so native and stretched frames share one slot.
-    let hudless: Option<ID3D12Resource> = if size == window && !compact_fg() {
-        p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
-    } else {
-        sl_stretched(p, window, format)
-    };
+    let hudless = sl_color(p, window, format);
+    if hudless.is_none() {
+        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "color_allocation");
+    }
     let stretch = size != window;
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
