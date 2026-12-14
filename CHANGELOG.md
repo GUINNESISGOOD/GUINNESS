@@ -2,9 +2,9 @@
 
 ## 0.2.0
 
-- Make mip uploads ahead of the frame and cap how many a frame records.
-- Pack small buffer copies into shared slabs so they are not each rounded up to 64 KB.
-- Restore the full upscaler mip bias and a light sharpen after DLSS.
+- Remove the 4 MiB direct-slab allocator and restore the established uploaded-buffer allocation path.
+- Restore the VRAM-pressure gate for ahead-of-frame mip creation and cap submissions at 24 texture-copy regions, deferring the rest in order.
+- Retain the full upscaler mip bias, 0.25 default RCAS sharpening, and 16x anisotropic filtering for mip-filtered samplers.
 
 ## 0.1.2
 

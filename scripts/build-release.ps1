@@ -16,6 +16,8 @@ Packages existing builds. Both must carry a build ID of the current commit, from
 of this script.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes to tracked files (test builds only).
+.PARAMETER NoInstall
+Builds and packages the release without copying it to C:\Games\Guinness.
 .EXAMPLE
 .\scripts\build-release.ps1 -TargetDir F:\DevCaches\whiskey-fat
 #>
@@ -24,6 +26,7 @@ param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [switch]$SkipBuild,
     [switch]$AllowDirty,
+    [switch]$NoInstall,
     [switch]$Help
 )
 
@@ -265,7 +268,7 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('guinness.exe', 'guinness-launcher.exe', 'guinness-updater.exe', 'LICENSE', 'LEESMIJ.txt')
+$rootFiles = @('guinness.exe', 'guinness-launcher.exe', 'guinness-updater.exe', 'LICENSE', 'README.md')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|opus-COPYING|libdeflate-COPYING)\.txt$'
@@ -275,7 +278,7 @@ $copies = [ordered]@{
     'licenses/opus-COPYING.txt' = 'third-party/opus-1.5.2/COPYING'
     'licenses/libdeflate-COPYING.txt' = 'third-party/libdeflate-1.27/COPYING'
     'LICENSE' = 'LICENSE'
-    'LEESMIJ.txt' = 'LEESMIJ.txt'
+    'README.md' = 'README.md'
     'scripts/get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
@@ -392,9 +395,13 @@ try {
 
 Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version, build $buildId ($(@($shaderFiles).Count + 1) shader files)."
 
-$install = 'C:\Games\Guinness'
-New-Item -ItemType Directory -Force -Path $install | Out-Null
-& robocopy $release $install /E /R:1 /W:1 /NFL /NDL /NJH /NJS /nc /ns | Out-Null
-if ($LASTEXITCODE -ge 8) { throw "Could not copy the build to $install (robocopy $LASTEXITCODE)." }
-$global:LASTEXITCODE = 0
-Write-Host "Installed to $install"
+if (-not $NoInstall) {
+    $install = 'C:\Games\Guinness'
+    New-Item -ItemType Directory -Force -Path $install | Out-Null
+    & robocopy $release $install /E /R:1 /W:1 /NFL /NDL /NJH /NJS /nc /ns | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "Could not copy the build to $install (robocopy $LASTEXITCODE)." }
+    $global:LASTEXITCODE = 0
+    Write-Host "Installed to $install"
+} else {
+    Write-Host 'Skipped install copy (-NoInstall).'
+}

@@ -1,28 +1,30 @@
-# Guinness Launcher v0.1
+# Guinness Launcher v0.2.0
 
-**Guinness Launcher** is a community build of [Whiskey](https://github.com/nerofrizzy/Whiskey) v0.1.1 (based on [VODKA v0.7.0](https://github.com/skuza-oss/vodka)) for NVIDIA RTX PCs. It focuses on smoother driving, stable VRAM use and fewer visual glitches.
+Guinness Launcher is a community build based on [Whiskey](https://github.com/nerofrizzy/Whiskey) and [VODKA](https://github.com/skuza-oss/vodka), licensed under GPL-3.0-or-later. It runs Xbox Series game files on Windows PCs with NVIDIA RTX graphics.
 
-## What's different from Whiskey v0.1.1
+## v0.2.0
 
-- **VRAM stays under control**: streaming pressure now starts at ~88% of your VRAM budget instead of 100%, so a 16 GB card no longer fills up and stutters. Idle texture/tile heaps are trimmed faster and old DLSS features are released before new ones. Tune with `LARP_STREAM_PRESSURE_MARGIN_PCT` (default `12`, `0` = original behaviour).
-- **Less pop-in while driving**: nearby objects and textures load earlier while you drive, as long as there is VRAM headroom. When memory gets tight, VRAM stability wins.
-- **Stable door textures**: textures no longer flip between sharpness levels every frame.
-- **No flicker at the bottom edge**: fixed edge sampling on the HUD plane and a 1-pixel borderless mismatch.
-- **6x DLSS frame generation** option in the in-game menu (F10).
-- **DirectStorage workers capped** on CPUs with many cores, and slow title threads are raised in priority.
-- **Missing pipelines can be compiled from the menu** using all CPU threads.
-- **Build label** (commit and date) shown in the F9 overlay, in the launcher and at the top of the log.
-- **Own identity**: the build is called Guinness Launcher and the engine is `guinness.exe`. It has its own app identifier and its own folders for logs, data (saves and settings) and shader cache, separate from other installs. The launcher starts empty; old saves can be copied over once. The Whiskey auto-updater is turned off, so your build is never overwritten.
-- **The launcher always starts the `guinness.exe` next to it.**
+- Keeps the default VRAM target at 90% of the DXGI budget. Mip textures are prepared ahead only while the existing streaming budget allows it; otherwise they are created by the normal drain path.
+- Records at most 24 texture-copy regions per submission. Remaining regions keep their resources and queue order for a later submission.
+- Uses the established uploaded-buffer allocation path, including the existing shared heap allocator where applicable.
+- Retains the full `log2(render width / output width)` upscaler mip bias, 0.25 default RCAS sharpening, and 16x anisotropic filtering for mip-filtered samplers.
 
 ## Install
 
-1. Download `GuinnessLauncher-v0.1-win64.zip` from [Releases](../../releases)
-2. Unzip it anywhere (or into `C:\Games\Guinness`)
-3. Start `guinness-launcher.exe`
+1. Download `GuinnessLauncher-v0.2.0-win64.zip` from [Releases](https://github.com/GUINNESS-IS-GOOD/GUINNESS/releases).
+2. Extract the archive to a folder such as `C:\Games\Guinness`.
+3. Keep the launcher, engine, updater, shader files, licenses, and README together.
+4. Start `guinness-launcher.exe` and select your game folder. Required runtimes are downloaded when needed.
 
-You need your own Xbox Series game files. NVIDIA RTX recommended.
+The launcher starts the `guinness.exe` beside it. Saves, settings, logs, and shader caches use Guinness's own data folders. The Whiskey updater is disabled for this build; Guinness updates are offered by its own launcher.
+
+## In game
+
+- **F9** shows the build label, frame timing, VRAM use and budget, render and output sizes, and upscaler state.
+- **F10** opens the existing graphics controls.
+
+No additional setup options are required. You need your own game files. NVIDIA RTX graphics are recommended.
 
 ## Credits
 
-All credit for the foundation goes to [Skuza & VODKA](https://github.com/skuza-oss/vodka) and [frizzynero & Whiskey](https://github.com/nerofrizzy/Whiskey). Licensed under GPL-3.0, source code included in this repo.
+The foundation comes from Skuza and VODKA, with work from frizzynero and Whiskey. Guinness also includes upstream VODKA 0.7.1 particle fixes credited in the release notes. Source code is included in this repository under GPL-3.0-or-later.

@@ -675,6 +675,60 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Takes at most `max_copies` texture-copy regions, splitting multi-region
+/// operations at a region boundary and leaving the rest in FIFO order.
+/// Each operation retains the resources it needs across the deferred frame.
+pub(crate) fn take_copy_batch(max_copies: usize) -> Vec<Op> {
+    let mut ops = take();
+    let mut batch = Vec::new();
+    let mut deferred = Vec::new();
+    let mut copies_left = max_copies;
+    let mut limit_hit = max_copies == 0;
+
+    for op in ops.drain(..) {
+        if limit_hit {
+            deferred.push(op);
+            continue;
+        }
+
+        match op {
+            Op::Upload { into, buffer, mut copies } => {
+                if copies.len() > copies_left {
+                    let rest = copies.split_off(copies_left);
+                    batch.push(Op::Upload { into: into.clone(), buffer: buffer.clone(), copies });
+                    deferred.push(Op::Upload { into, buffer, copies: rest });
+                    limit_hit = true;
+                } else {
+                    copies_left -= copies.len();
+                    batch.push(Op::Upload { into, buffer, copies });
+                    limit_hit = copies_left == 0;
+                }
+            }
+            Op::Copy { from, into, mut subresources } => {
+                if subresources.len() > copies_left {
+                    let rest = subresources.split_off(copies_left);
+                    batch.push(Op::Copy { from: from.clone(), into: into.clone(), subresources });
+                    deferred.push(Op::Copy { from, into, subresources: rest });
+                    limit_hit = true;
+                } else {
+                    copies_left -= subresources.len();
+                    batch.push(Op::Copy { from, into, subresources });
+                    limit_hit = copies_left == 0;
+                }
+            }
+            op @ Op::GpuUpload { .. } => {
+                copies_left -= 1;
+                batch.push(op);
+                limit_hit = copies_left == 0;
+            }
+            op @ Op::Shows { .. } => batch.push(op),
+        }
+    }
+
+    requeue(deferred);
+    batch
+}
+
 /// Puts `ops` back in front of the queue. A submission that hit its time
 /// budget leaves the rest for the next frame.
 pub(crate) fn requeue(ops: Vec<Op>) {
@@ -1353,8 +1407,9 @@ fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
 /// `try_send`: the submitting thread never waits for a place in the queue.
 /// ported from larpcity/larp 3bb6c427
 fn made_ahead(hosted: &Arc<Hosted>) {
-    // Always try. Skipping this when the card is over the target put every
-    // CreateResource back on the submitting thread (0 textures made ahead).
+    if !crate::cardmem::may_make_mip_ahead() {
+        return;
+    }
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }
@@ -1372,6 +1427,11 @@ fn made_ahead(hosted: &Arc<Hosted>) {
 
 fn make_early(hosted: Arc<Hosted>) {
     use crate::texevents::MadeEarly;
+    if !crate::cardmem::may_make_mip_ahead() {
+        add(EARLY_HELD_BACK, 1);
+        hosted.not_given_early();
+        return;
+    }
     if Arc::strong_count(&hosted) <= 1 {
         add(EARLY_UNHELD, 1);
         hosted.early_dealt_with();

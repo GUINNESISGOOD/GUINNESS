@@ -212,6 +212,15 @@ pub fn texture_upgrade_cap() -> u32 {
     if pressure_level() == 1 { 10 } else { 40 }
 }
 
+/// Whether an ahead-of-frame mip texture may consume card memory.
+/// Require a current budget sample and keep at least 64 MiB below the
+/// stricter of the configured target and 90% of the DXGI budget.
+pub(crate) fn may_make_mip_ahead() -> bool {
+    let Some(f) = figures() else { return false };
+    let target = f.target().min(f.budget.saturating_mul(90) / 100);
+    f.used.saturating_add(64 << 20) <= target && pressure_level() < 2
+}
+
 pub fn under_pressure() -> bool {
     TRIM_PRESSURE.load(Relaxed)
 }

@@ -167,8 +167,6 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
-    /// Small uploaded buffer packed into a shared slab (`crate::directslab`).
-    direct_lease: Option<crate::directslab::DirectLease>,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -2359,7 +2357,6 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
-            direct_lease: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
     }
@@ -2618,18 +2615,6 @@ impl Shadow {
     /// apart from the copies of memory the GPU owns.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
-        if len <= crate::directslab::MAX_SLICE
-            && let Some(a) = crate::directslab::alloc(crate::directslab::PoolKind::Uploaded, len)
-        {
-            let mut shadow = Shadow::new(a.buffer, a.direct, a.gpu, start, len);
-            *shadow.watched.get_mut() = NOT_WATCHED;
-            shadow.owned = true;
-            shadow.uploaded = Some(object);
-            shadow.direct_lease = Some(a.lease);
-            UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_add(a.alloc_len, Ordering::Relaxed);
-            return Some(shadow);
-        }
         let size = len.next_multiple_of(1 << 16);
         // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
         // maps, written in place at closes ([`objdirect`]); else, or where it
