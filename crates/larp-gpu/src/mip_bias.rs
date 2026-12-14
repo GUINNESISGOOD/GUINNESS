@@ -71,10 +71,17 @@ pub(crate) fn parse(value: &str) -> Mode {
     }
 }
 
-/// The mode configured by `LARP_MIP_BIAS` at startup.
+/// The mode configured by `LARP_MIP_BIAS`. Unset uses `auto-soft`:
+/// `log2(render width / output width)` on mip-filtered samplers while an
+/// upscaler is on. `0` or `off` leaves the title's bias. Comparison
+/// samplers (shadow maps), point samplers (UI) and samplers with a flat
+/// LOD range (many post passes) are left alone.
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
+    *MODE.get_or_init(|| match std::env::var(SWITCH) {
+        Ok(v) => parse(&v),
+        Err(_) => Mode::AutoSoft,
+    })
 }
 
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`

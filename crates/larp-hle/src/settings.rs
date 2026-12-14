@@ -262,7 +262,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => None,
         },
         Target::FirstPersonFov => None,
-        Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
+        Target::DrawScale => parse_scale_env(&text, 0.20, 2.0),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
     };
@@ -293,7 +293,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
+        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.3)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -775,6 +775,18 @@ fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
         .and_then(Opt::written)
 }
 
+/// Object and streaming distance multiplier. 1.5 until F10 sets another.
+static DRAW_DISTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3fc0_0000); // 1.5f32
+
+pub fn draw_distance() -> f32 {
+    f32::from_bits(DRAW_DISTANCE.load(std::sync::atomic::Ordering::Relaxed)).clamp(1.0, 2.0)
+}
+
+fn set_draw_distance(scale: f64) {
+    let scale = (scale as f32).clamp(1.0, 2.0);
+    DRAW_DISTANCE.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Scales un-overridden draw-distance fields (`lod_scale`, `grass_lod`,
 /// and inverse `small_cull_threshold` for `< 1.0`) from their captured base `o.title`,
 /// or restores `o.title` when `scale` is `None`.
@@ -843,7 +855,8 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
-    let draw_scale = draw_scale_value(&s.opts);
+    let draw_scale = draw_scale_value(&s.opts).or(Some(1.5));
+    set_draw_distance(draw_scale.unwrap_or(1.5));
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.

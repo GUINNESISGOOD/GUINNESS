@@ -78,7 +78,7 @@ impl Default for LaunchOptions {
             card_budget: None,
             ultimate_edition: false,
             vice_city_pack: false,
-            dlss_preset: DEFAULT.into(),
+            dlss_preset: "K".into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,

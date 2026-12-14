@@ -65,8 +65,9 @@ impl Mode {
     }
 }
 
-/// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
-static ASKED: AtomicU32 = AtomicU32::new(0);
+/// The strength asked for, 0 (off) to 1, as an `f32`'s bits. 0.3 is the
+/// default RCAS strength until a menu row replaces it.
+static ASKED: AtomicU32 = AtomicU32::new(0.3f32.to_bits());
 
 /// Which DLSS sharpening filter is selected (`Mode::Rcas` by default).
 static MODE: AtomicU32 = AtomicU32::new(Mode::Rcas as u32);
