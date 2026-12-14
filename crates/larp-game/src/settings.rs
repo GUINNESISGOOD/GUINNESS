@@ -84,6 +84,8 @@ pub enum Target {
     TargetFps,
     /// How many frames between updates of the two farthest sun-shadow cascades.
     FarShadowEvery,
+    /// Restores the v0.1.0 streaming target, cache dumps and heap compaction.
+    LegacyStreaming,
 }
 
 impl Target {
@@ -95,7 +97,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
-            Target::Sharpening => Some("0.3"),
+            Target::Sharpening => Some("0"),
             Target::RayReconstruction => Some("off"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
@@ -108,10 +110,11 @@ impl Target {
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
-            Target::DrawScale => Some("150%"),
+            Target::DrawScale => Some("125%"),
             Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::TargetFps => Some("55"),
             Target::FarShadowEvery => Some("1"),
+            Target::LegacyStreaming => Some("off"),
         }
     }
 
@@ -139,7 +142,8 @@ impl Target {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::TargetFps
-            | Target::FarShadowEvery => false,
+            | Target::FarShadowEvery
+            | Target::LegacyStreaming => false,
         }
     }
 }
@@ -802,6 +806,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("1", 1.0), c("2", 2.0), c("4", 4.0)],
         when: When::Now,
         env: Some("LARP_FAR_SHADOW_EVERY"),
+    },
+    Setting {
+        key: "legacy_streaming",
+        page: Page::Picture,
+        label: "0.1.0 streaming",
+        about: "Restores the previous streaming target, full cache dumps and heap compaction, for comparison. Off keeps the 90% budget, slow trim and no live texture moves.",
+        target: Target::LegacyStreaming,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_LEGACY_STREAMING"),
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

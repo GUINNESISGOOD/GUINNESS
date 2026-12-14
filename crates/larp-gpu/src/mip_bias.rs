@@ -113,7 +113,7 @@ pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
     let v = match mode {
         Mode::Off => 0.0,
         Mode::Auto => log(ratio).map_or(0.0, |l| l - 1.0),
-        Mode::AutoSoft => log(ratio).unwrap_or(0.0),
+        Mode::AutoSoft => log(ratio).unwrap_or(0.0).clamp(-0.5, 0.0),
         Mode::Offset(v) => v,
     };
     if v.is_finite() {
@@ -283,9 +283,9 @@ mod tests {
         assert!(close(offset(Mode::Auto, r(720.0, 1080.0)), -1.585));
         assert!(close(offset(Mode::Auto, r(720.0, 1440.0)), -2.0));
         assert!(close(offset(Mode::Auto, r(720.0, 2160.0)), -2.585));
-        assert!(close(offset(Mode::AutoSoft, r(720.0, 1080.0)), -0.585));
-        assert!(close(offset(Mode::AutoSoft, r(720.0, 1440.0)), -1.0));
-        assert!(close(offset(Mode::AutoSoft, r(720.0, 2160.0)), -1.585));
+        assert!(close(offset(Mode::AutoSoft, r(720.0, 1080.0)), -0.5));
+        assert!(close(offset(Mode::AutoSoft, r(720.0, 1440.0)), -0.5));
+        assert!(close(offset(Mode::AutoSoft, r(720.0, 2160.0)), -0.5));
         // Without upscaler, or an unusable ratio: nothing.
         for ratio in [None, Some(0.0), Some(-1.0), Some(f32::NAN), Some(f32::INFINITY)] {
             assert_eq!(offset(Mode::Auto, ratio), 0.0, "{ratio:?}");

@@ -270,6 +270,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "2" | "4" => text.trim().parse().ok(),
             _ => None,
         },
+        Target::LegacyStreaming => match text.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            "0" | "off" | "false" | "no" => Some(0.0),
+            _ => None,
+        },
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -298,7 +303,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.3)),
+        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -325,6 +330,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::TargetFps => set_target_fps(value.unwrap_or(55.0) as u32),
         Target::FarShadowEvery => set_far_shadow_asked(value.unwrap_or(1.0) as u32),
+        Target::LegacyStreaming => larp_gpu::cardmem::set_legacy_streaming(value.is_some_and(|v| v >= 0.5)),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -352,6 +358,7 @@ fn ours_status(target: Target) -> String {
         | Target::PanelScale
         | Target::TargetFps
         | Target::FarShadowEvery
+        | Target::LegacyStreaming
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -799,7 +806,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::TargetFps
-            | Target::FarShadowEvery => None,
+            | Target::FarShadowEvery
+        | Target::LegacyStreaming => None,
         }
     }
 }
@@ -839,7 +847,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::TargetFps
-            | Target::FarShadowEvery => {}
+            | Target::FarShadowEvery
+        | Target::LegacyStreaming => {}
         }
     }
 }
@@ -856,8 +865,8 @@ fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
 
 /// Object and streaming distance the menu asked for, and the live one the
 /// target frame rate may lower toward 1.0.
-static ASKED_DRAW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3fc0_0000);
-static DRAW_DISTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3fc0_0000); // 1.5f32
+static ASKED_DRAW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3fa0_0000);
+static DRAW_DISTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3fa0_0000); // 1.25f32
 static TARGET_FPS: AtomicU32 = AtomicU32::new(55);
 static FAR_SHADOW_ASKED: AtomicU32 = AtomicU32::new(1);
 static FAR_SHADOW_EVERY: AtomicU32 = AtomicU32::new(1);
@@ -911,8 +920,9 @@ pub fn note_base_fps(fps: f64) {
         larp_gpu::set_pace_line(pace_line());
         return;
     }
+    let pressed = larp_gpu::cardmem::pressure_level() >= 1;
     let target = f64::from(target);
-    if fps + 1.0 < target {
+    if pressed || fps + 1.0 < target {
         PACE_HIGH.store(0, Ordering::Relaxed);
         let n = PACE_LOW.fetch_add(1, Ordering::Relaxed) + 1;
         if n >= 2 {
@@ -936,22 +946,14 @@ pub fn note_base_fps(fps: f64) {
 fn step_pace(up: bool) {
     let asked = f32::from_bits(ASKED_DRAW.load(Ordering::Relaxed)).clamp(1.0, 2.0);
     let live = draw_distance();
-    let every = far_shadow_every();
-    let floor = FAR_SHADOW_ASKED.load(Ordering::Relaxed).clamp(1, 4);
     if up {
-        if every > floor {
-            let next = if every >= 4 { 2 } else { floor };
-            FAR_SHADOW_EVERY.store(next.max(floor), Ordering::Relaxed);
-        } else if live + 0.02 < asked {
+        if live + 0.02 < asked {
             let next = (live + 0.05).min(asked);
             DRAW_DISTANCE.store(next.to_bits(), Ordering::Relaxed);
         }
     } else if live > 1.02 {
         let next = (live - 0.05).max(1.0);
         DRAW_DISTANCE.store(next.to_bits(), Ordering::Relaxed);
-    } else if every < 4 {
-        let next = if every < 2 { 2 } else { 4 };
-        FAR_SHADOW_EVERY.store(next, Ordering::Relaxed);
     }
     larp_gpu::set_pace_line(pace_line());
 }
@@ -979,13 +981,7 @@ unsafe fn default_tex_upgrades(block: *mut u8, opts: &[Opt]) {
     for o in opts {
         if o.def.key == "max_tex_upgrades_per_frame" && o.written().is_none() {
             // SAFETY: the caller's block.
-            unsafe { put(block, o.def.target, 40.0) };
-        }
-        if matches!(o.def.key, "directional_shadow_quality" | "shadow_soft_shadows" | "local_shadow_quality")
-            && o.written().is_none()
-        {
-            // SAFETY: the caller's block. Ultra when the menu has not chosen.
-            unsafe { put(block, o.def.target, 3.0) };
+            unsafe { put(block, o.def.target, f64::from(larp_gpu::cardmem::texture_upgrade_cap())) };
         }
     }
 }
@@ -1055,8 +1051,8 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
-    let draw_scale = draw_scale_value(&s.opts).or(Some(1.5));
-    set_draw_distance(draw_scale.unwrap_or(1.5));
+    let draw_scale = draw_scale_value(&s.opts).or(Some(1.25));
+    set_draw_distance(draw_scale.unwrap_or(1.25));
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
@@ -1301,8 +1297,31 @@ pub unsafe fn updating(manager: usize) {
 /// # Safety
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
+/// Writes the live upgrade cap into the current settings block. Not on the render thread.
+///
+/// # Safety
+/// `manager` is the title's settings manager.
+unsafe fn pace_texture_upgrades(manager: usize) {
+    let guard = state();
+    let Some(s) = guard.as_ref() else { return };
+    let Some(m) = s.manager else { return };
+    let chosen = s
+        .opts
+        .iter()
+        .find(|o| o.def.key == "max_tex_upgrades_per_frame")
+        .and_then(|o| o.written());
+    let mut cap = f64::from(larp_gpu::cardmem::texture_upgrade_cap());
+    if let Some(v) = chosen {
+        cap = cap.min(v);
+    }
+    let block = (manager + m.current_at) as *mut u8;
+    // SAFETY: the current block is BLOCK_SIZE and 0x560 is the upgrades field.
+    unsafe { write(block, 0x560, Kind::I32, cap) };
+}
+
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
+    unsafe { pace_texture_upgrades(manager) };
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {

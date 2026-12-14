@@ -444,7 +444,7 @@ pub fn tick_begin() {
     {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        let slept_ok = if crate::host::last_frame_us() > 40_000 {
+        let slept_ok = if crate::host::last_frame_us() > 30_000 || crate::cardmem::under_pressure() {
             // The frame before was already late. Reflex's sleep would stack
             // another wait on top of the hitch (seen as reflex_ms beside thin_wait).
             true
