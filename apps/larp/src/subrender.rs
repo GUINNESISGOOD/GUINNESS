@@ -835,17 +835,14 @@ fn asked(most: usize) -> Option<usize> {
     let workers = std::env::var("LARP_SUBRENDER_WORKERS").ok();
     let async_env = std::env::var("LARP_ASYNC_COMPUTE").ok();
     let one_q = std::env::var("LARP_ONE_QUEUE").ok();
-    let chosen = asked_with(most, workers.as_deref(), async_env.as_deref(), one_q.as_deref());
-    if let Some(n) = chosen
-        && async_compute_active(async_env.as_deref(), one_q.as_deref())
-    {
-        tracing::warn!(
-            workers = n,
-            "recording threads: {n} workers forces the title's async compute queue OFF (1 + {n}*2 > 12 title context slots); \
-             set LARP_SUBRENDER_WORKERS=5 or auto to keep hardware async compute active"
-        );
+    // Older launchers always send a numeric worker count, even when async
+    // compute is requested. Its two contexts per worker must fit the title.
+    let requested = workers.as_deref();
+    if async_compute_active(async_env.as_deref(), one_q.as_deref()) {
+        tracing::info!(?requested, workers = BUILT, "recording threads: preserving async compute");
+        return None;
     }
-    chosen
+    asked_with(most, requested, async_env.as_deref(), one_q.as_deref())
 }
 
 /// Gives the title in the image at `base` the recording threads
