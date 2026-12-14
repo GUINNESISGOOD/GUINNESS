@@ -917,12 +917,10 @@ fn threads() -> usize {
         return n.min(MOST_THREADS);
     }
     let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
-    // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
-    // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
-    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
-    // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    // Half the logical cores, up to 16. A 6C/12T machine stays at 6 so the
+    // title threads keep a core. Larger CPUs were capped at 8 and a world-load
+    // batch then stalled the submit thread for hundreds of milliseconds.
+    (cpus / 2).clamp(2, 16)
 }
 
 fn start() {
@@ -1157,7 +1155,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let inner = held(&target.inner);
             if !target.done() {
                 let start = (threshold != 0).then(std::time::Instant::now);
-                target.wait_for_change(inner, true, std::time::Duration::from_millis(1));
+                target.wait_for_change(inner, true, std::time::Duration::from_micros(200));
                 if let Some(start) = start {
                     sleep_us += start.elapsed().as_micros() as u64;
                     waits += 1;
