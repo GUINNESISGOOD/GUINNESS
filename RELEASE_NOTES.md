@@ -32,3 +32,7 @@ Credits stay with Skuza, VODKA and frizzynero. GPL-3.0.
 
 - The 1% lows are still poor: frequent hitches can drop the 1% low into single digits.
 - The base frame rate can drop at times, especially when VRAM use goes over the target (memory pressure 2).
+
+## Next: 0.1.2
+
+Version 0.1.2 will try to optimize VRAM use without real compromises: reclaiming wasted and duplicated memory so full quality fits inside the budget, instead of lowering quality.
