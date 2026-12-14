@@ -865,8 +865,8 @@ fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
 
 /// Object and streaming distance the menu asked for, and the live one the
 /// target frame rate may lower toward 1.0.
-static ASKED_DRAW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3fa0_0000);
-static DRAW_DISTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3fa0_0000); // 1.25f32
+static ASKED_DRAW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3fc0_0000);
+static DRAW_DISTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3fc0_0000); // 1.5f32
 static TARGET_FPS: AtomicU32 = AtomicU32::new(55);
 static FAR_SHADOW_ASKED: AtomicU32 = AtomicU32::new(1);
 static FAR_SHADOW_EVERY: AtomicU32 = AtomicU32::new(1);
@@ -1051,8 +1051,8 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
-    let draw_scale = draw_scale_value(&s.opts).or(Some(1.25));
-    set_draw_distance(draw_scale.unwrap_or(1.25));
+    let draw_scale = draw_scale_value(&s.opts).or(Some(1.5));
+    set_draw_distance(draw_scale.unwrap_or(1.5));
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.

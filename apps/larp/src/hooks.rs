@@ -2193,7 +2193,7 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
     };
     let mut band = 3u32.saturating_sub(i as u32);
     // Farther than the screen can show: do not ask for the finest mips.
-    if metres.is_finite() && !larp_gpu::cardmem::legacy_streaming() {
+    if metres.is_finite() && !larp_gpu::cardmem::legacy_streaming() && larp_gpu::cardmem::under_pressure() {
         if metres > 200.0 {
             band = band.min(1);
         } else if metres > 80.0 {
