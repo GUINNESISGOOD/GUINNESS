@@ -1328,7 +1328,11 @@ pub fn landed(into: Destination, ok: bool) {
 pub(crate) fn prepare_burst(ops: &[Op]) {
     // When ahead creation stops, even medium batches otherwise fall
     // entirely on the submitting thread. Only parallelize required work.
-    let min_batch = if crate::cardmem::under_pressure() { 16 } else { 64 };
+    let min_batch = if crate::cardmem::under_pressure() || crate::cardmem::low_reserve() {
+        12
+    } else {
+        32
+    };
     if ops.len() < min_batch {
         return;
     }
@@ -1367,8 +1371,11 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
             .collect()
     });
     let share = pending.len().div_ceil(helpers.len() + 1);
-    for (helper, chunk) in helpers.iter().zip(pending.chunks(share)) {
-        let _ = helper.give(chunk.to_vec());
+    let mut pending = pending.into_iter();
+    for helper in helpers {
+        let chunk: Vec<_> = pending.by_ref().take(share).collect();
+        if chunk.is_empty() { break }
+        let _ = helper.give(chunk);
     }
 }
 
