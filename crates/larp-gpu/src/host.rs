@@ -15375,38 +15375,22 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
-/// Whether explicit VSync (`LARP_VSYNC=1`) was requested.
+/// Keep explicit user choices. Default DLSS-G to synchronized presentation
+/// when Streamline confirms support. Never combine sync with tearing flags.
 pub(crate) fn vsync_requested() -> bool {
-    static VSYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *VSYNC.get_or_init(|| {
-        std::env::var("LARP_VSYNC")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-    })
+    static VSYNC: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    VSYNC.get_or_init(|| crate::explicit_bool_env("LARP_VSYNC"))
+        .unwrap_or_else(|| crate::dlssfg::dlss_wanted()
+            && crate::streamline::dlssg_vsync_supported() == Some(true))
 }
 
-/// Resolved `(sync_interval, flags)` for `IDXGISwapChain::Present`.
-/// When `LARP_VSYNC=1`, uses `Present(1, 0)` on plain/FSR/XeSS paths and on
-/// Streamline DLSS-G when `is_vsync_support_available` is supported (falling
-/// back to `Present(0, 0)` if Streamline explicitly reports VSync unsupported).
 pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
-    if vsync_requested() {
-        if crate::streamline::active()
-            && crate::dlssfg::dlss_wanted()
-            && crate::streamline::dlssg_vsync_supported() == Some(false)
-        {
-            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    "VSync: Streamline reports DLSS-G VSync unavailable on this driver/display \
-                     (is_vsync_support_available=false); falling back to sync_interval=0 without tearing"
-                );
-            }
-            return (0, DXGI_PRESENT(0));
-        }
-        return (1, DXGI_PRESENT(0));
+    if crate::streamline::active() && crate::dlssfg::dlss_wanted() {
+        let supported = crate::streamline::dlssg_vsync_supported();
+        let sync = vsync_requested() && supported != Some(false);
+        return (u32::from(sync), DXGI_PRESENT(0));
     }
-    (0, present_flags())
+    if vsync_requested() { (1, DXGI_PRESENT(0)) } else { (0, present_flags()) }
 }
 
 struct Presenter {
