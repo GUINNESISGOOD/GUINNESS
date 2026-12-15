@@ -314,6 +314,7 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        crate::pipeline::anticipate_mesh(pipeline);
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -1904,7 +1905,6 @@ plain! {
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
     GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
-    SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch = state::dispatch, (x: u32, y: u32, z: u32);
@@ -1950,6 +1950,7 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
+const SET_PIPELINE: u64 = after(19);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
@@ -1998,6 +1999,15 @@ extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
     S_OK
 }
+extern "system" fn set_pipeline(this: This, pipeline: This) {
+    let list = front(this);
+    if !list.closed && list.recording.is_some() {
+        crate::pipeline::anticipate_mesh(pipeline);
+        list.retain(pipeline);
+        list.put(SET_PIPELINE, &[pipeline as u64]);
+    }
+}
+
 extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;

@@ -53,6 +53,7 @@ pub(super) fn translate(list: This, chunk: &mut ReplayChunk, abandoned: &AtomicB
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                 super::super::reset(list, allocator, w[0] as This);
             }
+            SET_PIPELINE => super::super::set_pipeline(list, w[0] as This),
             CLOSE => {
                 super::super::close(list);
                 closed = true;

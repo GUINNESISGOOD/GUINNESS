@@ -301,6 +301,8 @@ fn preload_allowed_for(tier: u8) -> bool {
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     foliage: bool,
+    mesh: bool,
+    anticipated: AtomicBool,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_NO_DEPTH_OTHER`]).
@@ -355,9 +357,12 @@ impl Pending {
         };
         let foliage = shaders.iter().any(|shader|
             crate::cullfirst::foliage_graphics(shader.stage, &shader.container));
+        let mesh = shaders.iter().any(|shader| shader.stage == "mesh");
         Pending {
             shaders,
             foliage,
+            mesh,
+            anticipated: AtomicBool::new(false),
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(tier),
@@ -378,6 +383,8 @@ impl Pending {
         Pending {
             shaders: base.shaders.clone(),
             foliage: false,
+            mesh: false,
+            anticipated: AtomicBool::new(false),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(TIER_NONE),
@@ -507,7 +514,8 @@ impl Pending {
         let compute = made.is_some() && is_compute;
         let keep = made.is_none() || compute || keep_preload || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX
+                || self.anticipated.load(Ordering::Acquire);
             if !asked {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -589,7 +597,8 @@ impl Pending {
     /// meanwhile; returns `true` when released.
     fn release_if_unasked(&self) -> bool {
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+        let asked = self.asked.load(Ordering::Relaxed) != u64::MAX
+                || self.anticipated.load(Ordering::Acquire);
         if !asked {
             self.warmed.store(true, Ordering::Relaxed);
             self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -802,6 +811,27 @@ pub(crate) fn waiting() -> u64 {
 /// without queuing, waiting, or advancing drop/quad tracking.
 pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get().and_then(Option::as_ref)
+}
+
+/// Request a mesh PSO while the title is still recording its list.
+pub(super) fn anticipate_mesh(p: &Arc<Pending>) {
+    if !p.mesh || p.made.get().is_some() || p.anticipated.load(Ordering::Relaxed) {
+        return;
+    }
+    if super::skipped_shader(&p.shaders).is_none()
+        && workers()
+        && !p.anticipated.swap(true, Ordering::AcqRel)
+    {
+        start(p, REQUESTED);
+    }
+}
+
+pub(super) fn unavailable_reason(p: &Pending) -> &'static str {
+    match p.made.get() {
+        Some(None) => "host pipeline creation failed",
+        Some(Some(_)) => "host pipeline completed after the draw",
+        None => "host pipeline is still pending",
+    }
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);

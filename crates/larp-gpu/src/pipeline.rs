@@ -893,6 +893,25 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// Begin mesh PSO preparation at the front-list bind.
+pub(crate) fn anticipate_mesh(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: this is a live object passed to the pipeline binding API.
+    if unsafe { (*this).table() } == FUNCTIONS.0.as_ptr() {
+        make::anticipate_mesh(&pipeline(this).host);
+    }
+}
+
+pub(crate) fn unavailable_reason(this: This) -> &'static str {
+    if this.is_null() {
+        "no host pipeline was bound"
+    } else {
+        make::unavailable_reason(&pipeline(this).host)
+    }
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
