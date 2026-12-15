@@ -234,11 +234,67 @@ fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize
     s
 }
 
+/// A prefix of writes sorted by start address. Keep the two furthest
+/// endpoints from distinct owners so a refresh can exclude its own copy
+/// without scanning all writes that overlap it.
+#[derive(Default)]
+struct OwnerWrites {
+    ranges: Vec<(usize, usize, usize)>,
+    index: Vec<WriteBoundary>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WriteBoundary {
+    start: usize,
+    furthest: (usize, usize),
+    other: (usize, usize),
+}
+
+impl OwnerWrites {
+    fn extend(&mut self, writes: impl IntoIterator<Item = (usize, usize, usize)>) {
+        super::join_copy_ranges(&mut self.ranges, writes);
+        self.index.clear();
+        self.index.extend(self.ranges.iter().map(|&(owner, start, end)| WriteBoundary {
+            start,
+            furthest: (owner, end),
+            other: (0, 0),
+        }));
+        self.index.sort_unstable_by_key(|r| r.start);
+        let mut first = (0, 0);
+        let mut second = (0, 0);
+        for boundary in &mut self.index {
+            let item = boundary.furthest;
+            if item.0 == first.0 {
+                first.1 = first.1.max(item.1);
+            } else if item.1 > first.1 {
+                second = first;
+                first = item;
+            } else if item.1 > second.1 {
+                second = item;
+            }
+            boundary.furthest = first;
+            boundary.other = second;
+        }
+    }
+
+    fn meets_other(&self, owner: usize, from: usize, to: usize) -> bool {
+        if from >= to {
+            return false;
+        }
+        let count = self.index.partition_point(|entry| entry.start < to);
+        let Some(last) = count.checked_sub(1).map(|i| self.index[i]) else {
+            return false;
+        };
+        let end = if last.furthest.0 == owner { last.other.1 } else { last.furthest.1 };
+        end > from
+    }
+}
+
 /// The prefix's writes and reads, joined, for the checks of what follows.
 #[derive(Default)]
 struct Prefix {
     written: Vec<(usize, usize)>,
-    by_copy: Vec<(usize, usize, usize)>,
+    owners: OwnerWrites,
     read: Vec<(usize, usize)>,
 }
 
@@ -246,19 +302,12 @@ impl Prefix {
     fn take(&mut self, summaries: &[Summary]) {
         let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied());
         super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut self.by_copy, writes());
+        self.owners.extend(writes());
         super::join_ranges(
             &mut self.read,
             summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
         );
     }
-}
-
-/// Whether `copy`'s refresh of `[from, to)` meets a write of another copy
-/// (owner 0, a read-back or a card copy of unknown copy, is another to every
-/// copy: a copy is never at address 0).
-fn meets_other(p: &Prefix, copy: usize, from: usize, to: usize) -> bool {
-    super::touches_other(&p.written, &p.by_copy, copy, from, to)
 }
 
 /// Why `rest` is not closed against the prefix `p`, if it is not.
@@ -275,7 +324,7 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
     for s in rest {
         for &(copy, a, b, kind) in &s.reads {
             let hit = match kind {
-                K_REFRESH => meets_other(p, copy, a, b),
+                K_REFRESH => p.owners.meets_other(copy, a, b),
                 _ => super::touches(&p.written, a, b),
             };
             if hit {
@@ -643,7 +692,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             .chain(super::closed_in_line(closed))
             .collect();
         super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut p.by_copy, more);
+        p.owners.extend(more);
         if let Some(why) = rest_reason(&p, rest) {
             add(DEP_UNSENT, 1);
             said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
@@ -717,6 +766,25 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_write_index_matches_range_scan() {
+        let writes = [(1, 0, 100), (1, 8, 24), (2, 4, 17), (0, 30, 40), (3, 60, 75)];
+        let mut index = OwnerWrites::default();
+        for part in writes.chunks(2) {
+            index.extend(part.iter().copied());
+        }
+        for owner in 0..5 {
+            for from in 0..105 {
+                for to in from..105 {
+                    let expected = from < to && writes.iter().any(|&(writer, start, end)| {
+                        writer != owner && start < to && from < end
+                    });
+                    assert_eq!(index.meets_other(owner, from, to), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {
