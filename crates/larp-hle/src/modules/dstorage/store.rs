@@ -798,16 +798,12 @@ fn warm_limit() -> usize {
         let available = mem.ullAvailPhys.min(mem.ullAvailPageFile);
         if valid { super::inflate_cache::set_headroom(available); }
         let old = LIMIT.load(Relaxed);
-        // Keep a small return cache below 4 GiB. Require additional free
-        // space before regrowing so a cache fill cannot flip the tier back.
-        let mut limit = 0;
-        if valid {
-            for (threshold, capacity) in [(1u64, 16u64), (2, 32), (3, 64), (4, 128), (8, 512), (12, 1024), (20, 2048)] {
-                let bytes = capacity << 20;
-                let margin = if old != 0 && bytes > old { bytes - old } else { 0 };
-                if available >= (threshold << 30) + margin { limit = bytes; }
-            }
-        }
+        // A proportional budget avoids dropping the cache at each tier
+        // boundary. Shrink immediately and rebuild in small steps.
+        let surplus = available.saturating_sub(1024 << 20);
+        let target = if valid { (surplus / 12).min(2 << 30) } else { 0 };
+        let target = target & !((16 << 20) - 1);
+        let limit = target.min(old.saturating_add(32 << 20));
         let previous = LIMIT.swap(limit, Relaxed);
         if previous != limit {
             tracing::info!(limit_mib = limit >> 20, available_mib = mem.ullAvailPhys >> 20,

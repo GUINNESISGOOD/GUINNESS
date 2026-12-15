@@ -2058,6 +2058,9 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
+    /// Remaining optional retirement work for this frame.
+    trim_left: u64,
+    trim_items: u32,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
 }
@@ -2150,6 +2153,8 @@ impl Store {
             return;
         }
         self.looked = Some(frame);
+        self.trim_left = 16 << 20;
+        self.trim_items = 16;
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = crate::cardmem::figures() else {
@@ -2158,6 +2163,12 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
+        if f.used >= f.budget {
+            self.trim_left = 96 << 20;
+            self.trim_items = 64;
+        } else if f.used > f.target() {
+            self.trim_left = 32 << 20;
+        }
         let cap = kept_cap();
         let legacy = crate::cardmem::legacy_streaming();
         self.limit = if legacy && crate::cardmem::under_pressure() && cap.is_none() {
@@ -2179,15 +2190,12 @@ impl Store {
         // Bound optional cleanup per frame to avoid a mass retirement spike.
         if !legacy && cap.is_none() {
             let age = if f.used > f.target() { 12 } else { 90 };
-            let mut freed = 0;
-            for _ in 0..16 {
+            while self.trim_left != 0 && self.trim_items != 0 {
                 let Some((_, name)) = self.kept.first_key_value() else { break };
                 if self.by_name.get(name).is_some_and(|s| frame.saturating_sub(s.kept_frame) < age) {
                     break;
                 }
-                let Some(bytes) = self.drop_oldest(frame) else { break };
-                freed += bytes;
-                if freed >= 16 << 20 { break }
+                if !self.trim_one(frame) { break }
             }
         }
         self.trim_to_limit(frame);
@@ -2199,17 +2207,28 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            let before = self.kept_bytes;
+            if !self.trim_one(frame) { break }
+            free += before.saturating_sub(self.kept_bytes);
         }
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if !self.trim_one(frame) {
                 break;
             }
         }
+    }
+
+    fn trim_one(&mut self, frame: u64) -> bool {
+        if self.trim_left == 0 || self.trim_items == 0 {
+            return false;
+        }
+        let Some(bytes) = self.drop_oldest(frame) else { return false };
+        self.trim_left = self.trim_left.saturating_sub(bytes);
+        self.trim_items -= 1;
+        true
     }
 
     /// The least recently kept texture leaves the store (counted): its

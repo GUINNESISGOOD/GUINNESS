@@ -1,12 +1,12 @@
-/// "Guinness v0.4.0-beta.2" plus the short commit and the build date from
+/// "Guinness v0.4.0-beta.3" plus the short commit and the build date from
 /// `WHISKEY_BUILD_ID` (`<12 hex>-<yyyymmddhhmmss>`, or `dev`).
 
 pub fn banner() -> String {
     let detail = detail(env!("WHISKEY_BUILD_ID"));
     if detail.is_empty() {
-        "Guinness v0.4.0-beta.2".to_owned()
+        "Guinness v0.4.0-beta.3".to_owned()
     } else {
-        format!("Guinness v0.4.0-beta.2 {detail}")
+        format!("Guinness v0.4.0-beta.3 {detail}")
     }
 }
 

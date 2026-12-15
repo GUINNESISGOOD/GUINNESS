@@ -49,7 +49,7 @@ pub(crate) struct Desc {
     nodes: u32,
 }
 
-/// A heap's answers, one per query: the answer, then (diagnostics) a word
+/// A heap's answers, one per query: the answer, then a word
 /// that is not 0 from the recording of the query's End until the list that
 /// ended it has run. Held by the heap and by every host list whose steps
 /// name them, until it is reset.
@@ -61,7 +61,6 @@ impl Answers {
     fn answer(&self, index: u32) -> usize {
         std::ptr::from_ref(&self.words[index as usize][0]) as usize
     }
-    #[cfg(feature = "diagnostics")]
     fn pending(&self, index: u32) -> &AtomicU64 {
         &self.words[index as usize][1]
     }
@@ -161,11 +160,13 @@ pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc
 /// counted by value (diagnostics).
 pub(crate) fn landed(at: usize) -> u64 {
     // SAFETY: an answer of a heap the resolving list holds.
-    let value = unsafe { &*(at as *const AtomicU64) }.load(Ordering::Relaxed);
+    let value = unsafe { &*(at as *const AtomicU64) }.load(Ordering::Acquire);
+    // SAFETY: the pending word belongs to the same live answer.
+    let pending = unsafe { &*((at + 8) as *const AtomicU64) }.load(Ordering::Acquire);
+    // A previous or partially accumulated zero cannot prove occlusion.
+    let value = if pending != 0 && value == 0 { OLD } else { value };
     #[cfg(feature = "diagnostics")]
     {
-        // SAFETY: the answer's pending word follows it.
-        let pending = unsafe { &*((at + 8) as *const AtomicU64) }.load(Ordering::Relaxed);
         if pending != 0 {
             count(C_LATE, 1);
         }
@@ -474,12 +475,9 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
         }
     }
     list.queries().open.store(!q.open.is_empty(), Ordering::Relaxed);
-    #[cfg(feature = "diagnostics")]
-    {
-        heap.answers.pending(index).store(1, Ordering::Relaxed);
-        let at = std::ptr::from_ref(heap.answers.pending(index)) as *mut u8;
-        list.defer_write(at, crate::queue::Written::Own(0), 8);
-    }
+    heap.answers.pending(index).store(1, Ordering::Release);
+    let at = std::ptr::from_ref(heap.answers.pending(index)) as *mut u8;
+    list.defer_write(at, crate::queue::Written::Own(0), 8);
 }
 
 /// A title draw on `list` (`ran`: recorded on the host), with title

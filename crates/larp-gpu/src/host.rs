@@ -15687,7 +15687,7 @@ impl Meter {
             self.intervals.push(dt_us);
             LAST_FRAME_US.store(dt_us, Ordering::Relaxed);
             LAST_GPU_US.store(h_us[HITCH_GPU_WAIT].min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
-            let stream_limit = crate::cardmem::pace_streaming(h_us[HITCH_MIPS]);
+            let stream_limit = crate::stream_budget::finish_frame(h_us[HITCH_MIPS], h_us[HITCH_PREP]);
             note_window_hitch(dt_us, &h_us);
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They

@@ -9552,7 +9552,13 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
-        let why = |_: &str| {};
+        let why = |reason: &str| {
+            static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let occurrence = DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if occurrence <= 8 || occurrence.is_power_of_two() {
+                tracing::warn!(kind, stride, max, occurrence, reason, "indirect command skipped");
+            }
+        };
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);

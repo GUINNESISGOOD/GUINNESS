@@ -1,21 +1,26 @@
-# Guinness 0.4.0 Beta 2
+# Guinness 0.4.0 Beta 3
 
-Enable **Beta update channel** in the launcher settings to receive this prerelease. The stable channel continues to receive Beta 1.
+Enable **Beta update channel** in launcher settings. This build is a prerelease. Beta 1 remains the default update channel.
 
-## GPU memory budgeting
+## Texture streaming and frame time
 
-- Reuse a DXGI memory-budget reading for up to 50 ms across frames. This avoids repeating the driver query solely because a new frame began.
-- Carry placement accounting across the same sampling window and continue to charge texture-heap growth against available headroom.
+- Replace the texture-upgrade controller with feedback from mip drain and command preparation time. A large mip spike reduces optional upgrades immediately. A filtered estimate and consecutive quiet frames govern recovery.
+- Allow a texture upgrade when the pool has limited reusable space and DXGI reports sufficient room for a new allocation block.
+- Preserve the existing upload, resource lifetime and descriptor publication order. The controller adds no frame-rate cap or launcher setting.
 
-## Texture streaming and submission
+## RAM and VRAM
 
-- Split speculative texture creation across two background workers on machines with at least 16 logical processors. Smaller systems use one worker.
-- Preserve the combined queue capacity. If one worker queue is full, try the other without blocking the submitting thread.
-- Start required parallel preparation at 24 pending operations and textures instead of 32 when memory pressure is low. The existing threshold of 12 under pressure is retained.
-- Keep texture copy and publication order intact. Existing budget guards and inline preparation still apply.
+- Scale the decoded BCPack return cache with available physical RAM and commit headroom. It shrinks as headroom falls and grows gradually as memory becomes available.
+- Share a single per-frame eviction allowance across repeated texture-release calls. Released textures are retired in bounded batches, with a larger allowance when VRAM reaches its reported budget.
+- Preserve live textures, recent reuse protection and GPU retirement fences. Draw distance and rendering quality settings carry over from Beta 2.
 
-## Validation and feedback
+## Object visibility
 
-The Windows package was built and its SHA-256 verified. In-game performance, image quality and stability still need gameplay verification. This beta covers preparation and budgeting. A full command-translation rewrite and new image-quality changes are outside this build.
+- A zero from an occlusion query that is still pending is treated as visible. A completed zero can still cull an object.
+- Record reasons for skipped indirect draws in release builds, with rate limiting. This should help identify remaining causes of missing geometry.
 
-For a useful comparison, use the same scene and graphics settings on both betas. Compare base FPS, 1% lows, and the logged mip preparation time during the same camera movement or route.
+## Results and validation
+
+The Beta 1 log ends before the first full performance interval. Beta 2 recorded 36.51 base FPS and a mean interval 1% low of 25.78 FPS across 34 intervals with at least 4,000 draws per frame. A direct performance delta is unavailable.
+
+The Windows package and SHA-256 are verified at release. The effects on gameplay, memory use and object visibility await capture on the same route. This beta replaces parts of streaming and visibility handling. The full command translator rewrite is still outstanding.

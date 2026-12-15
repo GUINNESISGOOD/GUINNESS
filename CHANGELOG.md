@@ -1,5 +1,10 @@
 # Guinness Launcher
 
+## 0.4.0-beta.3
+
+- Rework texture-upgrade pacing, RAM cache budgeting and VRAM retirement.
+- Treat pending zero occlusion results conservatively and log indirect draw failures in release builds.
+
 ## 0.4.0-beta.2
 
 - Reuse the DXGI memory budget sample for up to 50 ms across frame boundaries.
