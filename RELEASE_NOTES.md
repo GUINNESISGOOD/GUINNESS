@@ -45,6 +45,10 @@ This release brings together the 0.3.1, 0.3.2 and 0.3.3 hotfixes and adds two fo
 
 The lossless RAM compression experiment from 0.3.2 was removed in 0.3.3. The consolidated build uses the uncompressed cache.
 
+## Upgrading from 0.3.2 or 0.3.3
+
+Download the ZIP and extract the complete package. Launchers installed from those releases compare version numbers and require a one-time manual installation of this consolidated release.
+
 ## Validation
 
 The palm-tree and pavement changes still need in-game verification.
