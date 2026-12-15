@@ -2160,6 +2160,21 @@ impl Store {
             // gradually without forcing a full eviction on a single frame.
             self.limit = self.limit.min(self.kept_bytes.saturating_sub(16 << 20).max(32 << 20));
         }
+        // Age only released textures. A camera turn may reuse recent handles.
+        // Bound optional cleanup per frame to avoid a mass retirement spike.
+        if !legacy && cap.is_none() {
+            let age = if f.used > f.target() { 12 } else { 90 };
+            let mut freed = 0;
+            for _ in 0..16 {
+                let Some((_, name)) = self.kept.first_key_value() else { break };
+                if self.by_name.get(name).is_some_and(|s| frame.saturating_sub(s.kept_frame) < age) {
+                    break;
+                }
+                let Some(bytes) = self.drop_oldest(frame) else { break };
+                freed += bytes;
+                if freed >= 16 << 20 { break }
+            }
+        }
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
