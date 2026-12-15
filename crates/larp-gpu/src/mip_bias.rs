@@ -235,8 +235,14 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     let mut delta = offset(mode, ratio);
     // A title sampler can already compensate for upscaling. Apply only
     // the missing part of the automatic negative bias on those samplers.
-    if mode == Mode::AutoSoft && delta < 0.0 && desc.MipLODBias < 0.0 {
-        delta = (delta - desc.MipLODBias).min(0.0);
+    if mode == Mode::AutoSoft && delta < 0.0 {
+        // Point mip transitions jump a whole level. Respect deliberate
+        // prefiltering and restricted ranges on streaming and atlas views.
+        if desc.Filter.0 & 1 == 0 || desc.MinLOD > 0.0 || desc.MipLODBias > 0.0 {
+            delta = 0.0;
+        } else if desc.MipLODBias < 0.0 {
+            delta = (delta - desc.MipLODBias).min(0.0);
+        }
     }
     let (out, verdict) = apply(desc, delta);
     if SUMMARISED.load(Relaxed) {
