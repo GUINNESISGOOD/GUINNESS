@@ -1,5 +1,9 @@
 # Guinness Launcher
 
+## 0.4.0-beta.7
+
+- Grass and trees use the object draw distance. Tree quality is no longer forced up.
+
 ## 0.4.0-beta.6
 
 - Same package as the 0.4 release candidate, numbered so the existing launcher beta channel lists it.

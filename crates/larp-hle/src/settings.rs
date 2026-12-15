@@ -854,7 +854,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 }
 
 fn is_draw_scale_controlled(key: &str) -> bool {
-    matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold" | "tree_quality")
+    matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold")
 }
 
 fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
@@ -996,6 +996,10 @@ unsafe fn default_tex_upgrades(block: *mut u8, opts: &[Opt]) {
 unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
     let distance = scale.unwrap_or(1.20).clamp(1.0, 2.0);
     set_draw_distance(distance);
+    let object_lod = opts.iter().find(|opt| opt.def.key == "lod_scale").and_then(|opt| {
+        let base = opt.title?;
+        (base.is_finite() && base > 0.0).then_some(base * distance)
+    });
     for o in opts {
         if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
             continue;
@@ -1005,20 +1009,16 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
         };
         let val = match o.def.key {
             "lod_scale" if base.is_finite() && base > 0.0 => base * distance,
-            // Use the highest defined tree tier without raising every world LOD.
-            "tree_quality" if (0.0..=3.0).contains(&base) => 3.0,
             // Reduce the apparent-size cutoff as the viewing radius increases.
             "small_cull_threshold" if base.is_finite() && base > 0.0 => base / distance,
-            // Same viewing radius as object detail. A higher floor drew trees and grass farther than the world.
-            "grass_lod" if base.is_finite() && base > 0.0 => (base * distance).clamp(0.10, 4.0),
+            // Grass and trees use the object distance. Their own base kept a longer range.
+            "grass_lod" if base.is_finite() && base > 0.0 => {
+                object_lod.unwrap_or(base * distance).clamp(0.10, 4.0)
+            }
             _ => base,
         };
         // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
         unsafe { put(block, o.def.target, val) };
-        if o.def.key == "tree_quality" {
-            static LOGGED: std::sync::Once = std::sync::Once::new();
-            LOGGED.call_once(|| tracing::info!(original = base, selected = val, "tree quality"));
-        }
         if o.def.key == "lod_scale" {
             lod_want(Some(val));
         }

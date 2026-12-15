@@ -791,10 +791,10 @@ mod sampler {
             let mut rows = vec![Row { band: Band::Head, spans: head }];
             rows.push(Row {
                 band: Band::Plain,
-                spans: vec![span(0, "Guinness v0.4.0-beta.6", Tone::Dim)],
+                spans: vec![span(0, "Guinness v0.4.0-beta.7", Tone::Dim)],
             });
             let banner = crate::overlay::build_banner();
-            let detail = banner.strip_prefix("Guinness v0.4.0-beta.6 ").unwrap_or("");
+            let detail = banner.strip_prefix("Guinness v0.4.0-beta.7 ").unwrap_or("");
             if !detail.is_empty() {
                 rows.push(Row {
                     band: Band::Plain,
