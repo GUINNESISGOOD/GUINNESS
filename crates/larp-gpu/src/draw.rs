@@ -4584,9 +4584,10 @@ impl State {
             let mut promoted_srv_shifts = 0u32;
             if !stage.promoted_srvs.is_empty() {
                 self.seen.objects_now();
+                let (list_id, refresh) = list.refresh_key();
                 let key = (
-                    list.id(),
-                    list.refresh_key().1,
+                    list_id,
+                    refresh,
                     crate::descriptor::stage::seq(),
                     self.seen.objects_emptied,
                     list.deferred_write_epoch(),
@@ -4628,9 +4629,10 @@ impl State {
                 self.seen.refreshes_now(list);
                 self.seen.textures_now(list);
                 self.seen.objects_now();
+                let (list_id, refresh) = list.refresh_key();
                 let key = (
-                    list.id(),
-                    list.refresh_key().1,
+                    list_id,
+                    refresh,
                     crate::descriptor::stage::seq(),
                     self.seen.objects_emptied,
                     crate::descriptor::stage::moved(),
@@ -4898,7 +4900,8 @@ impl State {
                 }
             }
             if !stage.promoted_cbvs.is_empty() {
-                let key = (list.id(), list.refresh_key().1, crate::descriptor::stage::seq(), list.deferred_write_epoch());
+                let (list_id, refresh) = list.refresh_key();
+                let key = (list_id, refresh, crate::descriptor::stage::seq(), list.deferred_write_epoch());
                 if self.cbv_cache_key != key {
                     self.cbv_cache_key = key;
                     self.cbv_gpu_cache.clear();
@@ -7007,7 +7010,8 @@ impl State {
                     return zeros();
                 }
                 if u64::from(size) >= need {
-                    let key = (list.id(), list.refresh_key().1, crate::descriptor::stage::seq(), list.deferred_write_epoch());
+                    let (list_id, refresh) = list.refresh_key();
+                    let key = (list_id, refresh, crate::descriptor::stage::seq(), list.deferred_write_epoch());
                     if self.cbv_cache_key != key {
                         self.cbv_cache_key = key;
                         self.cbv_gpu_cache.clear();
