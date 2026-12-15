@@ -9535,7 +9535,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
-        let why = |reason: &str| {
+        let bound = self.pipeline as This;
+        #[cfg(not(feature = "diagnostics"))]
+        let why = move |reason: &str| {
             static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let occurrence = DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if occurrence <= 8 || occurrence.is_power_of_two() {
@@ -9546,7 +9548,7 @@ impl State {
                         max,
                         occurrence,
                         frame = crate::frame::current(),
-                        pipeline = %crate::pipeline::mesh_skip_label(self.pipeline as This),
+                        pipeline = %crate::pipeline::mesh_skip_label(bound),
                         reason,
                         "indirect command skipped"
                     );
