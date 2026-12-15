@@ -1,9 +1,9 @@
 # Guinness Launcher
 
-## 0.4.0-rc.1
+## 0.4.0-beta.6
 
-- Release candidate. Grass and tree detail follow the same draw distance as the rest of the world.
-- The beta update channel also offers numbered release candidates.
+- Same package as the 0.4 release candidate, numbered so the existing launcher beta channel lists it.
+- Grass and tree detail follow the same draw distance as the rest of the world.
 
 ## 0.4.0-beta.5
 
