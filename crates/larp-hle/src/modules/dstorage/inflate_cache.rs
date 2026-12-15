@@ -77,13 +77,44 @@ fn budget_mb(ram: Option<u64>) -> usize {
     }
 }
 
+static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+static PRESSURE_CAP: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Reclaim decoded archive blocks before discarding the texture return cache.
+pub(super) fn set_headroom(bytes: u64) {
+    let mb = match bytes >> 30 {
+        0 => 0,
+        1 => 32,
+        2 => 64,
+        3 => 128,
+        4..=5 => 256,
+        _ => 2048,
+    };
+    let cap = mb * MIB / SHARDS;
+    PRESSURE_CAP.store(cap as u64, Relaxed);
+    let Some(shards) = CACHE.get() else { return };
+    for shard in shards {
+        let mut retired = Vec::new();
+        if let Ok(mut cache) = shard.try_lock() {
+            while cache.used > cap {
+                let Some(key) = cache.order.pop_front() else { break };
+                if let Some((old, _)) = cache.data.remove(&key) {
+                    cache.used -= old.capacity();
+                    retired.push(old);
+                }
+            }
+        }
+        drop(retired);
+    }
+}
+
 fn budget() -> usize {
     #[cfg(test)]
     if let Some(limit) = tests::LIMIT.get() {
         return limit;
     }
     static BYTES: OnceLock<usize> = OnceLock::new();
-    *BYTES.get_or_init(|| {
+    let configured = *BYTES.get_or_init(|| {
         let mb = std::env::var("LARP_INFLATE_CACHE_MB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -91,11 +122,11 @@ fn budget() -> usize {
             .min(2048);
         tracing::info!(mb, "dstorage: decoded zlib working set");
         mb * MIB / SHARDS
-    })
+    });
+    configured.min(PRESSURE_CAP.load(Relaxed) as usize)
 }
 
 fn shard(key: &Key) -> &'static Mutex<Shard> {
-    static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
     let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
     let seed = match key.source {
         Source::File {
