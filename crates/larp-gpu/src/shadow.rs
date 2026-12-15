@@ -431,7 +431,8 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
-fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
+fn window_mapped_for(start: u64, len: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8, Option<Lines>)> {
+    let size = len.checked_next_multiple_of(1 << 16)?.checked_add(GRID12_SLACK)?;
     let host = host()?;
     let room = crate::cardmem::may_place(size);
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
@@ -442,7 +443,7 @@ fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *
         *spilled = size >= CARD_LEAST && crate::cardmem::placeline::enabled() && host.card_mapped_supported();
         return None;
     }
-    let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
+    let made = host.card_mapped_supported().then(|| heap_window_buffer(start, len, true)).flatten();
     if made.is_none() {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
     } else {
@@ -1932,7 +1933,7 @@ impl Drop for Shadow {
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         let window = self.window;
         if self.mapped {
-            MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
+            MAPPED[0].fetch_sub(self.len.next_multiple_of(1 << 16) + GRID12_SLACK, Ordering::Relaxed);
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -2540,10 +2541,9 @@ impl Shadow {
     /// within one submission: the host is taken to read a buffer's bytes
     /// where they lie.
     ///
-    /// A view in the heap's first line (or its first two, where its bytes
-    /// lie 8 past an element) has no line below it to start from, and is
-    /// left null. Loose windows carry a heap of their own with the same
-    /// alias lines ([`window_mirror`], issue #266). Any other copy without
+    /// Loose windows reserve two leading lines so even the first dword
+    /// can use a 12-byte grid. The fed heap starts at zero and can still
+    /// lack a suitable line for a view near the start. Any other copy without
     /// one is a buffer of its own with no heap to place in: its views off
     /// its elements are left null. Unordered views off an element are not
     /// made here at all (`crate::descriptor::host` `buffer_uav`).
@@ -5753,7 +5753,7 @@ const GRID12_SLACK: u64 = 2 * (1 << 16);
 /// [`Host::shared_buffer`]'s (write-back, CPU-mapped, unordered access) but
 /// placed; falls back to a committed buffer with no alias lines when the
 /// heap, the buffer or its mapping cannot be made.
-fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, Option<Lines>)> {
+fn heap_window_buffer(start: u64, len: u64, card: bool) -> Option<(ID3D12Resource, *mut u8, Option<Lines>)> {
     let host = host()?;
     let size = len.next_multiple_of(1 << 16).max(1);
     // SAFETY: plain heap creation on a live device.
@@ -5762,12 +5762,17 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
         host.device.CreateHeap(
             &D3D12_HEAP_DESC {
                 SizeInBytes: size + GRID12_SLACK,
-                Properties: D3D12_HEAP_PROPERTIES {
+                Properties: if card {
+                    D3D12_HEAP_PROPERTIES {
+                        Type: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_GPU_UPLOAD,
+                        ..Default::default()
+                    }
+                } else { D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_CUSTOM,
                     CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
                     MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
                     ..Default::default()
-                },
+                } },
                 Alignment: 0,
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
             },
@@ -5775,6 +5780,7 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
         )
     };
     let Some(heap) = made_heap.ok().and(heap) else {
+        if card { return None }
         tracing::debug!(
             start = format_args!("{start:#x}"),
             len,
@@ -5810,6 +5816,7 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
             })
     };
     let (Ok(()), Some(buffer)) = (placed, buffer) else {
+        if card { return None }
         tracing::debug!(
             start = format_args!("{start:#x}"),
             len,
@@ -5819,6 +5826,7 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
         return Some((buffer, data, None));
     };
     if data.is_null() {
+        if card { return None }
         tracing::debug!(
             start = format_args!("{start:#x}"),
             len,
@@ -5845,15 +5853,14 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
 fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     let mut spilled = false;
-    let mapped = window_mapped_for(len, &mut spilled);
+    let mapped = window_mapped_for(start, len, &mut spilled);
     let is_mapped = mapped.is_some();
     let (buffer, data, grid) = match mapped {
-        Some((buffer, data)) => (buffer, data, None),
+        Some(placed) => placed,
         None if card_only => return None,
-        // A heap of its own for the 64 KiB-shifted alias buffers of
-        // stride-12 views (or a committed buffer as before).
+        // Preserve the grid on the system memory fallback as well.
         None => {
-            let (buffer, data, grid) = heap_window_buffer(start, len)?;
+            let (buffer, data, grid) = heap_window_buffer(start, len, false)?;
             (buffer, data, grid)
         }
     };
