@@ -1,5 +1,10 @@
 # Guinness Launcher
 
+## 0.4.0-beta.1
+
+- Add an opt-in beta update channel for numbered GitHub prereleases.
+- Reuse the DXGI memory budget sample for up to 50 ms across frame boundaries.
+
 ## 0.3.1
 
 Combines all fixes from the 0.3.1, 0.3.2 and 0.3.3 hotfixes, plus follow-up fixes for geometry and pavement. See RELEASE_NOTES.md for details and measured performance.

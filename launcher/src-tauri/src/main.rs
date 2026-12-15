@@ -263,8 +263,8 @@ async fn import_runtime(
 }
 
 #[tauri::command]
-async fn check_update() -> Reply<updater::UpdateInfo> {
-    async_runtime::spawn_blocking(|| reply(updater::check()))
+async fn check_update(beta: bool) -> Reply<updater::UpdateInfo> {
+    async_runtime::spawn_blocking(move || reply(updater::check(beta)))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -274,6 +274,7 @@ async fn install_update(
     app: AppHandle,
     state: State<'_, Launcher>,
     larp_exe: PathBuf,
+    beta: bool,
 ) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
@@ -286,7 +287,7 @@ async fn install_update(
                 !state.runner.busy(),
                 "Stop Whiskey before installing an update"
             );
-            updater::install_and_restart(&app, &larp_exe)
+            updater::install_and_restart(&app, &larp_exe, beta)
         })())
     })
     .await

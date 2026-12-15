@@ -291,18 +291,17 @@ fn budget_hysteresis_keeps_trim_stable() {
 /// The last look at the system: the frame and the time of it, what it
 /// gave, and the bytes of the streamed textures' heaps then.
 struct Look {
-    frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
     placed: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { at: None, figures: None, heaps: 0, placed: 0 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none.
+/// at most once per [`HELD`]. `None`: the system reports none.
 fn look() -> (Option<Figures>, u64) {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut l);
@@ -318,8 +317,7 @@ pub(crate) fn low_reserve() -> bool {
 }
 
 fn refresh_look(l: &mut Look) {
-    let frame = crate::frame::current();
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+    if l.at.is_some_and(|at| at.elapsed() < HELD) {
         return;
     }
     l.figures = fresh_figures();
@@ -337,7 +335,7 @@ fn refresh_look(l: &mut Look) {
     }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
-    (l.frame, l.at) = (frame, Some(Instant::now()));
+    l.at = Some(Instant::now());
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);

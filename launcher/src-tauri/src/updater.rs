@@ -54,6 +54,10 @@ pub struct UpdateProgress {
 struct GitHubRelease {
     tag_name: String,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     body: Option<String>,
@@ -87,7 +91,13 @@ impl Ord for SemVer {
                 (true, true) => Ordering::Equal,
                 (true, false) => Ordering::Greater,
                 (false, true) => Ordering::Less,
-                (false, false) => self.pre.cmp(&other.pre),
+                (false, false) => {
+                    let beta_number = |pre: &str| pre.strip_prefix("beta.")?.parse::<u64>().ok();
+                    match (beta_number(&self.pre), beta_number(&other.pre)) {
+                        (Some(a), Some(b)) => a.cmp(&b),
+                        _ => self.pre.cmp(&other.pre),
+                    }
+                },
             })
     }
 }
@@ -232,7 +242,7 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 const GUINNESS_REPO: &str = "GUINNESS-IS-GOOD/GUINNESS";
 
-fn guinness_check() -> Result<UpdateInfo> {
+fn guinness_check(beta: bool) -> Result<UpdateInfo> {
     let none = UpdateInfo {
         current_version: CURRENT_VERSION.to_owned(),
         latest_version: CURRENT_VERSION.to_owned(),
@@ -253,8 +263,9 @@ fn guinness_check() -> Result<UpdateInfo> {
             return Ok(none);
         }
     };
+    let endpoint = if beta { "releases?per_page=50" } else { "releases/latest" };
     let response = match client
-        .get(format!("https://api.github.com/repos/{GUINNESS_REPO}/releases/latest"))
+        .get(format!("https://api.github.com/repos/{GUINNESS_REPO}/{endpoint}"))
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
@@ -273,12 +284,21 @@ fn guinness_check() -> Result<UpdateInfo> {
     if response.take(2_097_153).read_to_string(&mut body).is_err() {
         return Ok(none);
     }
-    let release: GitHubRelease = match serde_json::from_str(&body) {
-        Ok(release) => release,
-        Err(error) => {
-            eprintln!("update: {error}");
-            return Ok(none);
-        }
+    let release = if beta {
+        let releases: Vec<GitHubRelease> = serde_json::from_str(&body)?;
+        let selected = releases.into_iter().filter_map(|release| {
+            let version = parse_semver(&release.tag_name)?;
+            let numbered_beta = version.pre.strip_prefix("beta.")
+                .and_then(|number| number.parse::<u64>().ok())
+                .is_some_and(|number| number > 0);
+            let eligible = !release.draft
+                && if release.prerelease { numbered_beta } else { version.pre.is_empty() };
+            eligible.then_some((version, release))
+        }).max_by(|a, b| a.0.cmp(&b.0));
+        let Some((_, release)) = selected else { return Ok(none) };
+        release
+    } else {
+        serde_json::from_str(&body)?
     };
     let latest_version = release.tag_name.trim().trim_start_matches(['v', 'V']).to_owned();
     let asset = release.assets.iter().find(|a| {
@@ -326,9 +346,9 @@ fn guinness_digest(client: &Client, url: &str, asset: &str) -> Result<String> {
 
 /// Only the fork selected at build time can supply an update.
 /// An empty repository checks the public Guinness releases and stays quiet offline.
-pub fn check() -> Result<UpdateInfo> {
+pub fn check(beta: bool) -> Result<UpdateInfo> {
     if REPO.is_empty() {
-        return guinness_check();
+        return guinness_check(beta);
     }
     ensure!(!REPO.is_empty(), "This build has no Whiskey update repository configured.");
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
@@ -679,8 +699,8 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
 }
 
 /// Download, SHA-256 verify, extract, self-replace, and relaunch Whiskey from the latest GitHub Release.
-pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInfo> {
-    let info = check()?;
+pub fn install_and_restart(app: &AppHandle, core_exe: &Path, beta: bool) -> Result<UpdateInfo> {
+    let info = check(beta)?;
     let _ = core_exe;
     if !info.update_available {
         bail!("Whiskey v{} is already up to date", info.current_version);

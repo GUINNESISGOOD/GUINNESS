@@ -1831,6 +1831,8 @@ function renderAppearanceSection(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row">
+              <label for="beta-updates" class="setting-label">Beta update channel</label>
+              <input id="beta-updates" type="checkbox"${betaUpdatesEnabled() ? ' checked' : ''}>
               <label for="auto-update" class="setting-label">Automatic updates</label>
             </div>
             <p class="setting-desc">${boot.updatesEnabled
@@ -3745,6 +3747,14 @@ function plainNotes(text: string): string {
     .trim()
 }
 
+function betaUpdatesEnabled(): boolean {
+  try {
+    return localStorage.getItem('guinness-beta-updates') === '1'
+  } catch {
+    return false
+  }
+}
+
 function autoUpdateEnabled(): boolean {
   try {
     return localStorage.getItem(AUTO_UPDATE_KEY) === '1'
@@ -3834,7 +3844,12 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   updateChecking = true
   drawUpdateUi()
   try {
-    const info = await invoke<UpdateInfo>('check_update')
+    const beta = betaUpdatesEnabled()
+    const info = await invoke<UpdateInfo>('check_update', { beta })
+    if (beta !== betaUpdatesEnabled()) {
+      queueMicrotask(() => void checkForUpdates(true))
+      return
+    }
     updateInfo = info
     if (info.updateAvailable) {
       updateDismissed = false
@@ -3869,7 +3884,7 @@ async function installUpdate(): Promise<void> {
   updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
   updateChrome()
   try {
-    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe })
+    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe, beta: betaUpdatesEnabled() })
   } catch (error) {
     updateInstalling = false
     updateProgress = undefined
@@ -4009,7 +4024,16 @@ function wireEvents(): void {
 
   app.addEventListener('change', event => {
     const target = event.target as HTMLInputElement | HTMLSelectElement
-    if (target instanceof HTMLInputElement && target.id === 'auto-update') {
+    if (target instanceof HTMLInputElement && target.id === 'beta-updates') {
+      try {
+        localStorage.setItem('guinness-beta-updates', target.checked ? '1' : '0')
+        updateInfo = undefined
+        void checkForUpdates(true)
+      } catch {
+        target.checked = betaUpdatesEnabled()
+        setNotice('Could not save the update channel.', true)
+      }
+    } else if (target instanceof HTMLInputElement && target.id === 'auto-update') {
       try {
         localStorage.setItem(AUTO_UPDATE_KEY, target.checked ? '1' : '0')
       } catch {
