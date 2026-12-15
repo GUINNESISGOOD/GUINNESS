@@ -896,7 +896,10 @@ mod sampler {
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            rows.push(line("Game RAM", format!("{:.1} GiB", gb(crate::host::private_resident())), Tone::Value));
+            if let Some(available) = crate::host::available_physical_ram() {
+                rows.push(line("RAM available", format!("{:.1} GiB", gb(available)), Tone::Value));
+            }
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let target = crate::cardmem::figures().map(|f| f.target());
                 rows.extend(vram_rows(g[0][1], target, g[0][0]));
