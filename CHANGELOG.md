@@ -1,5 +1,13 @@
 # Guinness Launcher
 
+## 0.3.2
+
+- Give glossy highlights more current-frame weight when Ray Reconstruction uses its fallback mask. A mask supplied by the game still takes priority.
+- Cap the default motion blur length at 8 and raise water quality, lighting and wave simulation to at least High. Explicit settings take priority. Draw distance is unchanged.
+- Experiment with lossless compression for decoded BCPack data in RAM. A single background worker tries level 1 zlib on blocks from 64 KiB to 1 MiB. Only blocks saving at least 25% are stored compressed.
+- Check the zlib stream and decoded length before reuse. Fall back to the disk cache on decode failure. The original game files and GPU texture formats are unchanged.
+- Adjust cache limits using available physical memory and commit headroom. Report compression savings and decoded hits in the log. Show game and available system RAM separately in the overlay.
+
 ## 0.3.1
 
 - Request Ultra tree quality by default while respecting explicit settings. World distance remains at 1.2x by default.

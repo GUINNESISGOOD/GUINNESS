@@ -1,6 +1,14 @@
-# Guinness Launcher v0.3.1
+# Guinness Launcher v0.3.2
 
 Guinness Launcher is a community build based on [Whiskey](https://github.com/nerofrizzy/Whiskey) and [VODKA](https://github.com/skuza-oss/vodka), licensed under GPL-3.0-or-later. It runs Xbox Series game files on Windows PCs with NVIDIA RTX graphics.
+
+## v0.3.2
+
+- Give glossy highlights more current-frame weight when Ray Reconstruction uses its fallback mask. A mask supplied by the game still takes priority.
+- Cap the default motion blur length at 8 and raise water quality, lighting and wave simulation to at least High. Explicit settings take priority. Draw distance is unchanged.
+- Experiment with lossless compression for decoded BCPack data in RAM. A single background worker tries level 1 zlib on blocks from 64 KiB to 1 MiB. Only blocks saving at least 25% are stored compressed.
+- Check the zlib stream and decoded length before reuse. Fall back to the disk cache on decode failure. The original game files and GPU texture formats are unchanged.
+- Adjust cache limits using available physical memory and commit headroom. Report compression savings and decoded hits in the log. Show game and available system RAM separately in the overlay.
 
 ## v0.3.1
 
@@ -48,7 +56,7 @@ Guinness Launcher is a community build based on [Whiskey](https://github.com/ner
 
 ## Install
 
-1. Download `GuinnessLauncher-v0.3.1-win64.zip` from [Releases](https://github.com/GUINNESS-IS-GOOD/GUINNESS/releases).
+1. Download `GuinnessLauncher-v0.3.2-win64.zip` from [Releases](https://github.com/GUINNESS-IS-GOOD/GUINNESS/releases).
 2. Extract the archive to a folder such as `C:\Games\Guinness`.
 3. Keep the launcher, engine, updater, shader files, licenses, and README together.
 4. Start `guinness-launcher.exe` and select your game folder. Required runtimes are downloaded when needed.

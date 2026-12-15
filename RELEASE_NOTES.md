@@ -1,22 +1,21 @@
-# Guinness v0.3.1
+# Guinness v0.3.2
 
-Extract the complete GuinnessLauncher-v0.3.1-win64.zip package.
+Extract the complete GuinnessLauncher-v0.3.2-win64.zip package.
 
-- Request Ultra tree quality by default while respecting explicit settings. World distance remains at 1.2x by default.
-- Use the translated cloud density shader to investigate visible blocks. Preserve the original mip choice for point transitions and restricted or prefiltered samplers in automatic soft mode.
-- Cache decoded BCPack blocks on first use when at least 8 GiB of physical memory is available. The cache can grow to 2 GiB with at least 20 GiB available and shrinks under pressure.
-- Reduce repeated calculations in descriptor lookups, texture streaming and sampler setup.
+- Give glossy highlights more current-frame weight when Ray Reconstruction uses its fallback mask. A mask supplied by the game still takes priority.
+- Cap the default motion blur length at 8 and raise water quality, lighting and wave simulation to at least High. Explicit settings take priority. Draw distance is unchanged.
+- Experiment with lossless compression for decoded BCPack data in RAM. A single background worker tries level 1 zlib on blocks from 64 KiB to 1 MiB. Only blocks saving at least 25% are stored compressed.
+- Check the zlib stream and decoded length before reuse. Fall back to the disk cache on decode failure. The original game files and GPU texture formats are unchanged.
+- Adjust cache limits using available physical memory and commit headroom. Report compression savings and decoded hits in the log. Show game and available system RAM separately in the overlay.
 
 ## Changes by commit
 
-- [e290d77](https://github.com/GUINNESS-IS-GOOD/GUINNESS/commit/e290d77787adf1c07849b107953e6c68d0f89837) Use the translated volumetric cloud density pass on fresh and upgraded installs.
-- [20fd026](https://github.com/GUINNESS-IS-GOOD/GUINNESS/commit/20fd026442a08ce1c64fa85560478159ddb69c10) Preserve mip selection for point transitions and deliberately prefiltered views.
-- [dd0053b](https://github.com/GUINNESS-IS-GOOD/GUINNESS/commit/dd0053bb134886d3fa83bf7288b5f39af9763fce) Request the highest defined tree tier without overriding manual tree settings.
-- [f282595](https://github.com/GUINNESS-IS-GOOD/GUINNESS/commit/f2825951e97b2256383b0ebd1f9cfa2d6c541829) Cache decoded blocks on first use with spare RAM and trim incrementally up to 2 GiB.
-- [76a3101](https://github.com/GUINNESS-IS-GOOD/GUINNESS/commit/76a31010978c3f16594f0d4b47497e429b5c6d78) Read command list identity once per promoted descriptor cache key.
-- [e95a243](https://github.com/GUINNESS-IS-GOOD/GUINNESS/commit/e95a243636afa710f4c30330a422d32e0837b926) Compute the streaming distance multiplier once per frame instead of per texture.
-- [5dd37b6](https://github.com/GUINNESS-IS-GOOD/GUINNESS/commit/5dd37b6be889e07ab635fcf0e586aa66df0d265c) Cache automatic sampler bias when the render ratio changes.
+- [62e912d](https://github.com/GUINNESS-IS-GOOD/GUINNESS/commit/62e912d21d93d903297e4d6d245894a2d2d3642c) Reduce temporal smearing on glossy highlights in the fallback reconstruction mask.
+- [5d1102f](https://github.com/GUINNESS-IS-GOOD/GUINNESS/commit/5d1102f40cd1d707299b92f77e2612988ed5bfdf) Limit long default motion trails and raise low water lighting and wave settings.
+- [2203092](https://github.com/GUINNESS-IS-GOOD/GUINNESS/commit/220309266567479e8382aff0c57bfc2b247d2548) Compress reusable BCPack blocks losslessly on a bounded background worker.
+- [1b1d3ac](https://github.com/GUINNESS-IS-GOOD/GUINNESS/commit/1b1d3ac52ab86d1e0d62b1495364d764ab40fb58) Retain a small return cache near the memory watermark and check commit headroom.
+- [a512624](https://github.com/GUINNESS-IS-GOOD/GUINNESS/commit/a512624506fbe50e4f184552e41712b973354230) Distinguish process private memory from available system RAM in the performance overlay.
 
 ## Validation
 
-Build only. Tree visibility still depends on game submissions. Higher tree detail and the translated cloud shader can cost GPU time. The RAM cache covers eligible file-backed BCPack requests. Visual fixes and frame rate changes await in-game verification.
+Build only. The changes target haze on reflective surfaces and moving vehicles. Their visual impact remains unverified. Cache compression trades CPU time for RAM capacity. No FPS or VRAM improvement is claimed.
