@@ -176,7 +176,8 @@ pub(crate) struct Shadow {
 /// lines for the aliases, issue #266).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    /// The heap's bytes: the copy's buffer's.
+    /// Offset of the primary buffer in the heap and its usable size.
+    origin: u64,
     bytes: u64,
     /// Where the CPU maps the copy's buffer, when it is in card memory
     /// the CPU maps (`LARP_HEAP_DIRECT`, `crate::heapfeed`); 0 otherwise.
@@ -2496,7 +2497,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
+        shadow.lines = Some(Lines { heap, origin: 0, bytes: size, made: Mutex::new(Vec::new()), mapped });
         Some(shadow)
     }
 
@@ -2555,15 +2556,16 @@ impl Shadow {
         let line = 1u64 << 16;
         // 65,536 mod `element` repeats within `element` lines; line 0 is the
         // copy's own buffer.
-        let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
+        if offset >= lines.bytes { return None }
+        let absolute = lines.origin.checked_add(offset)?;
+        // For 12-byte views the first three lines cover all dword-aligned
+        // starts, including those less than 64 KiB into a loose window.
+        let k = (0..element).find(|&k| k * line <= absolute && (absolute - k * line).is_multiple_of(element))?;
         let from = k * line;
-        if from >= lines.bytes {
-            return None;
-        }
-        let bytes = lines.bytes - from;
+        let bytes = lines.origin.checked_add(lines.bytes)?.checked_sub(from)?;
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buffer) = made.iter().find(|m| m.0 == k) {
-            return Some((buffer.1.clone(), offset - from, bytes));
+            return Some((buffer.1.clone(), absolute - from, bytes));
         }
         let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
         crate::host::name(&buffer, || {
@@ -2576,7 +2578,7 @@ impl Shadow {
             lines.bytes >> 20
         );
         made.push((k, buffer.clone()));
-        Some((buffer, offset - from, bytes))
+        Some((buffer, absolute - from, bytes))
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -5801,7 +5803,7 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
     // SAFETY: plain creation in a live heap, then mapping of a live buffer.
     let placed = unsafe {
         host.device
-            .CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+            .CreatePlacedResource(&heap, GRID12_SLACK, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
             .and_then(|()| {
                 let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                 b.Map(0, None, Some(&mut data))
@@ -5830,8 +5832,8 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
     crate::host::MADE[3].fetch_add(size, Ordering::Relaxed);
     let lines = Lines {
         heap,
-        // The copy's own bytes: aliases past them would read the spare
-        // lines, never the copy (as the fed heap's: no undefined bytes).
+        // Leading space lets an alias begin before the first title byte.
+        origin: GRID12_SLACK,
         bytes: size,
         made: Mutex::new(Vec::new()),
         // Not the fed heap: never written in place by `LARP_HEAP_DIRECT`.
