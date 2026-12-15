@@ -854,7 +854,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 }
 
 fn is_draw_scale_controlled(key: &str) -> bool {
-    matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold")
+    matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold" | "tree_quality")
 }
 
 fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
@@ -974,6 +974,8 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
         };
         let val = match o.def.key {
             "lod_scale" if base.is_finite() && base > 0.0 => base * distance,
+            // Use the highest defined tree tier without raising every world LOD.
+            "tree_quality" if (0.0..=3.0).contains(&base) => 3.0,
             // Reduce the apparent-size cutoff as the viewing radius increases.
             "small_cull_threshold" if base.is_finite() && base > 0.0 => base / distance,
             // Preserve the established foliage range when extending the world.
@@ -988,6 +990,10 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
         };
         // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
         unsafe { put(block, o.def.target, val) };
+        if o.def.key == "tree_quality" {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| tracing::info!(original = base, selected = val, "tree quality"));
+        }
         if o.def.key == "lod_scale" {
             lod_want(Some(val));
         }
