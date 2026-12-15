@@ -1,5 +1,13 @@
 # Guinness Launcher
 
+## 0.3.3
+
+- Correct 12-byte geometry views near the beginning of loose buffers in RAM and GPU memory. Treat incomplete occlusion draws conservatively and give pending world geometry a short worker wait once per frame. Tree detail and draw distance remain unchanged.
+- Use DXGI queue readiness for base frames on supported swap chains with a bounded wait and a standard swap chain fallback. Leave frame generation pacing to the generator.
+- Remove experimental RAM compression. Balance archive and texture caches against available physical and commit memory. Favor recently reused blocks when reading from disk and retire unused GPU textures in small batches.
+- Raise standard 256x128 and 512x256 water reflection pairs to 1024x512 unless overridden. Skip redundant Ray Reconstruction mask generation when the game provides a mask.
+- Log private RAM, available RAM and commit headroom alongside VRAM samples.
+
 ## 0.3.2
 
 - Give glossy highlights more current-frame weight when Ray Reconstruction uses its fallback mask. A mask supplied by the game still takes priority.
