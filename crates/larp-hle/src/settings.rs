@@ -954,12 +954,21 @@ pub fn pace_line() -> String {
 /// # Safety
 /// `block` must be a writable settings block.
 unsafe fn surface_defaults(block: *mut u8, opts: &[Opt]) {
+    // Increase both axes together only for known low-resolution 2:1 pairs.
+    // Preserve disabled, custom and nonstandard reflection layouts.
+    let axis = |key: &str| opts.iter().find(|o| o.def.key == key && o.written().is_none()).and_then(|o| o.title);
+    let extent = (axis("water_reflection_res_x"), axis("water_reflection_res_y"));
+    let raise_reflections = matches!(extent, (Some(256.0), Some(128.0)) | (Some(512.0), Some(256.0)));
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| tracing::info!(original = ?extent, raise_reflections, "water reflection resolution"));
     let custom_blur = opts.iter().any(|o| o.def.key.starts_with("motion_blur") && o.written().is_some());
     for o in opts {
         if o.written().is_some() { continue }
         let Some(base) = o.title.filter(|v| v.is_finite()) else { continue };
         let value = match o.def.key {
             "motion_blur_limit" if !custom_blur && base > 8.0 => 8.0,
+            "water_reflection_res_x" if raise_reflections => 1024.0,
+            "water_reflection_res_y" if raise_reflections => 512.0,
             "water_quality" | "water_lighting_quality" | "water_surface_wave_sim_quality"
                 if (0.0..2.0).contains(&base) => 2.0,
             _ => continue,
