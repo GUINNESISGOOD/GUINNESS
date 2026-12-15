@@ -3,7 +3,6 @@
 ## 0.4.0-beta.1
 
 - Add an opt-in beta update channel for numbered GitHub prereleases.
-- Reuse the DXGI memory budget sample for up to 50 ms across frame boundaries.
 
 ## 0.3.1
 
