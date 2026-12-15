@@ -441,22 +441,16 @@ pub fn tick_begin() {
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    {
+    // Pace only the simulation thread. A skipped sleep must not count
+    // as a driver call or contribute marker overhead to the wait total.
+    let gpu_wait = crate::host::last_gpu_us();
+    if gpu_wait > 12_000 && u64::from(gpu_wait) * 2 > u64::from(crate::host::last_frame_us()) {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        let gpu_bound = {
-            let gpu = crate::host::last_gpu_us();
-            let frame = crate::host::last_frame_us();
-            gpu > 12_000 && u64::from(gpu) * 2 > u64::from(frame)
-        };
-        let slept_ok = if gpu_bound {
-            match api {
+        let slept_ok = match api {
             Backend::Streamline => crate::streamline::reflex_sleep(frame),
             // SAFETY: the host device.
             Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
-            }
-        } else {
-            true
         };
         if !slept_ok {
             REFUSED.fetch_add(1, Relaxed);

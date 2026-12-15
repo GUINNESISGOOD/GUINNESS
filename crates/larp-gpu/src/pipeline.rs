@@ -884,7 +884,11 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    // Monotonic first-bind flag. Avoid writing the shared cache line on
+    // every replay worker once the pipeline has been seen.
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed)
+        || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
         return;
     }
     let frame = crate::frame::current();

@@ -2986,6 +2986,7 @@ const HAD_INLINE_WORDS: usize = 32;
 
 /// One root parameter's argument as the host list has it.
 struct Had {
+    generation: u32,
     /// 0 while not known, else the [`Arg`].
     kind: u8,
     /// Number of valid words in `inline` (`u8::MAX` means `overflow` is active).
@@ -3001,7 +3002,7 @@ struct Had {
 
 impl Default for Had {
     fn default() -> Self {
-        Self { kind: 0, inline_len: 0, value: 0, inline: [0; HAD_INLINE_WORDS], overflow: Vec::new() }
+        Self { generation: 0, kind: 0, inline_len: 0, value: 0, inline: [0; HAD_INLINE_WORDS], overflow: Vec::new() }
     }
 }
 
@@ -3048,6 +3049,7 @@ impl Had {
 /// ([`Sent::forget`]).
 #[derive(Default)]
 struct Sent {
+    generation: [u32; 2],
     had: [Vec<Had>; 2],
 }
 
@@ -3055,7 +3057,13 @@ impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+        // Invalidate only this bind point without touching every cached
+        // constant block. Clear tags before a generation can be reused.
+        let i = usize::from(compute);
+        self.generation[i] = self.generation[i].wrapping_add(1);
+        if self.generation[i] == 0 {
+            self.had[i].clear();
+        }
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
@@ -3070,7 +3078,13 @@ impl Sent {
         if had.len() <= param as usize {
             had.resize_with(param as usize + 1, Had::default);
         }
-        &mut had[param as usize]
+        let slot = &mut had[param as usize];
+        let generation = self.generation[usize::from(compute)];
+        if slot.generation != generation {
+            slot.generation = generation;
+            slot.kind = 0;
+        }
+        slot
     }
 
     /// Sets the view at address `value`, or the table at handle `value`, at
@@ -4481,13 +4495,7 @@ impl State {
         }
         // Hoist per-draw invariant view-heap and live-serial setup once across
         // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
-        let list_ctx = if p.stages.iter().any(|s| {
-            s.plan.lists
-                || !s.promoted_table_srvs.is_empty()
-                || s.promoted_bundle.is_some()
-                || !s.promoted_table_uavs.is_empty()
-                || s.promoted_uav_bundle.is_some()
-        }) {
+        let list_ctx = if p.needs_list_context {
             match self.heaps[0] {
                 0 => None,
                 h => {
@@ -9535,9 +9543,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
-        let bound = self.pipeline as This;
+        let pipeline_at_call = self.pipeline;
         #[cfg(not(feature = "diagnostics"))]
-        let why = move |reason: &str| {
+        let why = |reason: &str| {
             static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let occurrence = DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if occurrence <= 8 || occurrence.is_power_of_two() {
@@ -9548,7 +9556,7 @@ impl State {
                         max,
                         occurrence,
                         frame = crate::frame::current(),
-                        pipeline = %crate::pipeline::mesh_skip_label(bound),
+                        pipeline = %crate::pipeline::mesh_skip_label(pipeline_at_call as This),
                         reason,
                         "indirect command skipped"
                     );

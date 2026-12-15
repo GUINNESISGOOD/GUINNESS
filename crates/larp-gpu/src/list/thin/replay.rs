@@ -41,13 +41,42 @@ fn at<T>(words: &[u64], from: usize, count: usize) -> *const T {
     }
 }
 
+/// Consecutive root writes only mutate this recording's draw state. Keep
+/// their order and never hold the state lock across a draw or other work.
+#[inline]
+fn root_write(op: u64) -> bool {
+    matches!(op, TABLE | ROOT_VIEW | COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS)
+        || op == Plain::COMPUTE_CONSTANT as u64 || op == Plain::GRAPHICS_CONSTANT as u64
+}
+
+#[inline]
+fn apply_root(s: &mut crate::draw::State, op: u64, w: &[u64]) {
+    match op {
+        TABLE => {
+            let layout = (w[0] & 2 != 0).then(|| w[2]);
+            s.set_table_noted(w[0] & 1 != 0, (w[0] >> 32) as u32, w[1], layout);
+        }
+        ROOT_VIEW => s.set_view(w[0] & 1 != 0, (w[0] >> 32) as u32, w[1], w[2]),
+        COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => {
+            let n = w[1] as u32 as usize;
+            let ptr = at::<u32>(w, 2, n);
+            // SAFETY: at checks the entire array in the aligned chunk. The
+            // state copies the values before this borrowed command expires.
+            let values = if ptr.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(ptr, n) } };
+            s.set_constants(op == COMPUTE_CONSTANTS, w[0] as u32, values, (w[0] >> 32) as u32);
+        }
+        _ => s.set_constants(op == Plain::COMPUTE_CONSTANT as u64, w[0] as u32, &[w[1] as u32], w[2] as u32),
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 pub(super) fn translate(list: This, chunk: &mut ReplayChunk, abandoned: &AtomicBool) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
-    for (op, w) in commands(&chunk.records, &chunk.words) {
+    let mut stream = commands(&chunk.records, &chunk.words).peekable();
+    while let Some((op, w)) = stream.next() {
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
@@ -66,6 +95,18 @@ pub(super) fn translate(list: This, chunk: &mut ReplayChunk, abandoned: &AtomicB
             continue;
         }
         if skip && op != CLOSE && op != RESET {
+            continue;
+        }
+        if root_write(op) {
+            with_state(list, |_, s| {
+                apply_root(s, op, w);
+                // Leave each 64th command to the cancellation check above.
+                while calls % 64 != 63 {
+                    let Some((next, words)) = stream.next_if(|(next, _)| root_write(*next)) else { break };
+                    apply_root(s, next, words);
+                    calls += 1;
+                }
+            });
             continue;
         }
         if run_plain(op, list, w) {
@@ -107,22 +148,6 @@ pub(super) fn translate(list: This, chunk: &mut ReplayChunk, abandoned: &AtomicB
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
             HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            TABLE => {
-                let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
-                let (handle, layout) = (w[1], noted.then_some(w[2]));
-                with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
-            }
-            ROOT_VIEW => {
-                let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
-                let (address, size) = (w[1], w[2]);
-                with_state(list, |_, s| s.set_view(compute, slot, address, size));
-            }
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
             VERTEX_BUFFERS => {
                 let views = if w[1] != 0 { payload(w, 2, (w[0] >> 32) as usize) } else { std::ptr::null() };

@@ -847,7 +847,18 @@ impl BindTrace {
     }
 }
 
+fn needs_list_context(stages: &[Stage]) -> bool {
+    stages.iter().any(|s| {
+        s.plan.lists
+            || !s.promoted_table_srvs.is_empty()
+            || s.promoted_bundle.is_some()
+            || !s.promoted_table_uavs.is_empty()
+            || s.promoted_uav_bundle.is_some()
+    })
+}
+
 pub(crate) struct HostPipeline {
+    pub(crate) needs_list_context: bool,
     pub(crate) graph: Option<crate::work_graph::Graph>,
     pub(crate) bind_trace: Option<Box<BindTrace>>,
     /// A compute pipeline (else graphics).
@@ -1623,6 +1634,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                needs_list_context: needs_list_context(&bound),
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1707,6 +1719,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                needs_list_context: needs_list_context(&bound),
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1870,6 +1883,7 @@ impl HostPipeline {
             root,
             pso_unk,
             root_unk,
+            needs_list_context: needs_list_context(&bound),
             stages: bound,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },

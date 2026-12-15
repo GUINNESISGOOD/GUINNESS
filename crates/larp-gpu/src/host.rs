@@ -1470,7 +1470,9 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
         };
         // SAFETY: the clock's fence and this thread's event.
         unsafe {
-            if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
+            if clock.fences[queue].GetCompletedValue() < target
+                && clock.fences[queue].SetEventOnCompletion(target, event).is_ok()
+            {
                 WaitForSingleObject(event, INFINITE);
             }
         }
@@ -5072,15 +5074,15 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
     }
 }
 
-/// Of the line's things in order (a flight: its host queue and the value
-/// signalled on that queue's fence behind it; a write or a signal behind a
-/// flight: `None`): how many, from the front, can be landed when the card
-/// has reached `completed` on each queue's fence: everything ahead of the
-/// first flight it has not run. A later flight never lands before an
-/// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// Stop at the first unfinished flight. Writes and signals stay behind
+/// their flight even when the other queue has already finished.
+fn ready_prefix(items: &[Late], completed: [u64; 2]) -> Result<usize, (usize, u64)> {
+    for (i, item) in items.iter().enumerate() {
+        if let Late::Run(f) = item && f.fence > completed[f.queue] {
+            return if i == 0 { Err((f.queue, f.fence)) } else { Ok(i) };
+        }
+    }
+    Ok(items.len())
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -6924,11 +6926,6 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
-/// [`settle_now`] for a fence the title blocks on.
-pub(crate) fn settle_for_fence() {
-    settle_now(WHY_FENCE);
-}
-
 /// Since the last frame-rate line, with [`late`]: the most host lists
 /// waiting in [`Line::landed`] at once, and the longest time in
 /// microseconds from a flight's landing to the reset of its lists.
@@ -7169,36 +7166,30 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
-                // SAFETY: plain queries.
+                // No temporary fence vector or scan of the blocked suffix
+                // while holding the same lock used to enqueue submissions.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
-                }
+                let n = match ready_prefix(&line.line, completed) {
+                    Ok(n) => n,
+                    Err(first) => break Err(first),
+                };
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
+                line.in_hand.clear();
+                line.in_hand.extend(items.iter().filter_map(|l| match l {
+                    Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+                    _ => None,
+                }));
                 break Ok(items);
             }
         };
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
             Err((queue, target)) => {
+                // Completion can race the release of the line lock.
+                if unsafe { host.fences[queue].GetCompletedValue() } >= target {
+                    continue;
+                }
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
@@ -9459,10 +9450,10 @@ impl Host {
         // the queue is held, which the line's lock must not be taken under.
         let air = self
             .flights(crate::queues::COMPUTE, 0, |flights, waited| {
-                let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
+                let live = &flights[flights.partition_point(|f| f.0 <= waited)..];
                 let latest = live.last()?.0;
                 let mut named: Option<FastSet<usize>> = Some(FastSet::default());
-                for (_, t) in &live {
+                for (_, t) in live {
                     match (t, named.as_mut()) {
                         (Some(t), Some(n)) => n.extend(
                             t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
@@ -9948,9 +9939,11 @@ impl Host {
                 crate::residency::execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
-                fence.SetEventOnCompletion(sent, event)?;
-                let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
+                if fence.GetCompletedValue() < sent {
+                    fence.SetEventOnCompletion(sent, event)?;
+                    let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
+                    wait_card(event, "a mip level read back");
+                }
                 Ok(())
             })()
         };
@@ -10104,10 +10097,12 @@ impl Host {
                 let after = *order;
                 drop(order);
                 self.card_sent(crate::queues::GRAPHICS);
-                fence.SetEventOnCompletion(sent, event)?;
-                let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "card copies fetched");
-                drop(waiting);
+                if fence.GetCompletedValue() < sent {
+                    fence.SetEventOnCompletion(sent, event)?;
+                    let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
+                    wait_card(event, "card copies fetched");
+                    drop(waiting);
+                }
                 Ok(after)
             })()
         };
@@ -10535,11 +10530,13 @@ impl Host {
                     crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
-                    let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
-                    stood(waiting);
-                    working(was_working);
+                    if self.fences[crate::queues::GRAPHICS].GetCompletedValue() < value {
+                        self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
+                        let was_working = working(false);
+                        wait_card(self.event, "a submission waited for at once");
+                        stood(waiting);
+                        working(was_working);
+                    }
                     Ok(())
                 })()
             };
@@ -10722,10 +10719,12 @@ impl Host {
     }
 
     /// Whether host queue `of` still has work signalled above `floor` that
-    /// the card has not completed, checked without taking the `waited` or line locks.
+    /// the card has not completed and the other queue has not already ordered.
     fn has_flights(&self, of: usize, floor: u64) -> bool {
         let latest = self.signalled[of].load(Ordering::Acquire);
-        if latest <= floor {
+        // An existing queue wait orders every subsequent list on that queue.
+        // Skip building Touch for work already covered by that wait.
+        if latest <= floor || latest <= self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)] {
             return false;
         }
         // SAFETY: a plain query.
@@ -10740,7 +10739,14 @@ impl Host {
     /// so far ([`Host::order`]). `None` if there are none.
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
+        if latest <= floor {
+            return None;
+        }
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
+        let floor = floor.max(waited);
+        if latest <= floor {
+            return None;
+        }
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
         let floor = floor.max(done);
@@ -10748,7 +10754,7 @@ impl Host {
             return None;
         }
         let line = line();
-        let flights: Vec<(u64, Option<&Touch>)> = line
+        let flights: smallvec::SmallVec<[(u64, Option<&Touch>); 8]> = line
             .line
             .iter()
             .filter_map(|item| match item {
@@ -11658,7 +11664,11 @@ impl Host {
             }
             sendprep::blocked();
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            // Only outstanding compare plans pin the result arena. Later
+            // unrelated flights can stay in flight once the arena resets.
+            relay_wait(WHY_MOST, |line| {
+                !line.settling && !line.line.iter().any(|item| matches!(item, Late::Run(f) if f.card.is_some()))
+            });
             settled += settling.elapsed();
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
@@ -11952,10 +11962,15 @@ impl Host {
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
+                    let fence = &self.fences[crate::queues::GRAPHICS];
+                    if fence.GetCompletedValue() >= value {
+                        return Ok(false);
+                    }
+                    fence.SetEventOnCompletion(value, self.event).map(|()| true)
                 });
                 match waited {
-                    Ok(()) => {
+                    Ok(false) => {}
+                    Ok(true) => {
                         working(false);
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                         let _noted = crate::stall::doing(crate::stall::Doing::CardWait, this_submission);
@@ -15620,6 +15635,7 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    window_frames: u64,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
     /// ([`Meter::intervals_line`]).
@@ -15642,6 +15658,7 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            window_frames: 0,
             presented: None,
             intervals: Vec::new(),
             prep_copies: HitchCopies::default(),
@@ -15754,6 +15771,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.window_frames += 1;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -15964,13 +15982,18 @@ impl Meter {
             let gpu_us = LAST_GPU_US.load(Ordering::Relaxed);
             let guest = u64::from(guest_us);
             let gpu = u64::from(gpu_us);
-            let unaccounted = guest.saturating_sub(gpu).saturating_sub(fence_us.min(guest));
+            // Fence and Reflex waits are thread-time sums over the window.
+            // Neither can be subtracted from the longest frame. gpu_ms is
+            // the last frame's host wait, not GPU execution time.
+            let window_frames = std::mem::take(&mut self.window_frames);
             tracing::info!(
+                window_frames,
+                fence_thread_ms_per_frame = format_args!("{:.3}", fence_us as f64 / 1e3 / window_frames.max(1) as f64),
                 guest_ms = format_args!("{:.1}", guest as f64 / 1e3),
                 fence_ms = format_args!("{:.1}", fence_us as f64 / 1e3),
                 reflex_ms = format_args!("{:.1}", reflex_us as f64 / 1e3),
                 gpu_ms = format_args!("{:.1}", gpu as f64 / 1e3),
-                unaccounted_ms = format_args!("{:.1}", unaccounted as f64 / 1e3),
+                gpu_scope = "last frame host wait",
                 "frame split over 5 s"
             );
             let (ahead, full, drain_ns, drain_subs) = crate::mips::take_drain_line();

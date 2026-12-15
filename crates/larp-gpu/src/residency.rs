@@ -217,6 +217,9 @@ fn wait_for(fence: &ID3D12Fence, value: u64) {
     // SAFETY: a null event waits synchronously. On failure, poll until
     // completion or device removal (GetCompletedValue returns u64::MAX).
     unsafe {
+        if fence.GetCompletedValue() >= value {
+            return;
+        }
         if fence
             .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
             .is_err()

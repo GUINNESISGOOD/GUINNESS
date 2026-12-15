@@ -23,8 +23,7 @@
 //!   queued calls are still pending.
 //!
 //! Drain points ([`drain`]) where the title thread waits until every call
-//! queued so far has executed: `PresentX`, final queue `Release`, blocking
-//! `SetEventOnCompletion` with no event handle, and a null-queue
+//! queued so far has executed: `PresentX`, final queue `Release`, and a null-queue
 //! `ExecuteCommandLists`. (Upstream also drains on queue `Suspend`; this tree
 //! has no queue suspend method, so there is no such drain point here.)
 //! Fences still signal when their flights land after the worker submits them,

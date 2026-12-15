@@ -320,15 +320,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
     if event.is_null() {
-        return fence.wait_null_event_with(value, || {
-            // With submissions sent to the card and not waited for
-            // (`crate::host::late`) the signal may be behind them: settle
-            // them without holding `fence.waiters` before blocking.
-            if crate::host::late() {
-                crate::submitahead::drain(crate::submitahead::Drain::Fence);
-                crate::host::settle_for_fence();
-            }
-        });
+        // The submit worker and relay run independently. Wait for this
+        // fence only, never drain unrelated later work on either queue.
+        return fence.wait_null_event_with(value, || {});
     }
     // Lock-free fast path when no rewind is in progress and `fence.value` has
     // already reached `value`. Read-only pre-screen avoids touching TLS when
