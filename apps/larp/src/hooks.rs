@@ -2170,6 +2170,7 @@ fn stream_lookahead_enabled() -> bool {
 fn lookahead_scale(scale: f32) -> f32 {
     static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     static DISTANCE: AtomicU64 = AtomicU64::new(0);
+    static FACTOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
     if !stream_lookahead_enabled() { return scale }
     let frame = larp_gpu::frame::current();
     let last = FRAME.load(Ordering::Relaxed);
@@ -2192,9 +2193,10 @@ fn lookahead_scale(scale: f32) -> f32 {
         let down = if larp_gpu::cardmem::pressure_level() >= 2 { 200 } else { 35 };
         let next = extra.clamp(old.saturating_sub(down), old + 50);
         DISTANCE.store(next, Ordering::Relaxed);
+        let radius = 1.0 + (LOOKAHEAD_DISTANCE - 1.0) * next as f32 * 0.001;
+        FACTOR.store((radius * radius).recip().to_bits(), Ordering::Relaxed);
     }
-    let radius = 1.0 + (LOOKAHEAD_DISTANCE - 1.0) * DISTANCE.load(Ordering::Relaxed) as f32 * 0.001;
-    scale / (radius * radius)
+    scale * f32::from_bits(FACTOR.load(Ordering::Relaxed))
 }
 
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
