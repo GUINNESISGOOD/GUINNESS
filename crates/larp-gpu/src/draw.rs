@@ -9539,7 +9539,20 @@ impl State {
             static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let occurrence = DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if occurrence <= 8 || occurrence.is_power_of_two() {
-                tracing::warn!(kind, stride, max, occurrence, reason, "indirect command skipped");
+                if kind == 10 {
+                    tracing::warn!(
+                        kind,
+                        stride,
+                        max,
+                        occurrence,
+                        frame = crate::frame::current(),
+                        pipeline = %crate::pipeline::mesh_skip_label(self.pipeline as This),
+                        reason,
+                        "indirect command skipped"
+                    );
+                } else {
+                    tracing::warn!(kind, stride, max, occurrence, reason, "indirect command skipped");
+                }
             }
         };
         // Skip before the argument clamp can mutate the indirect buffer.

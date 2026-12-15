@@ -7754,6 +7754,25 @@ impl Drop for CutExecuted {
     }
 }
 
+/// A staged `Shows` is published only when its host texture exists and every
+/// copy or upload into it in this drain was recorded.
+fn publish_staged_show(texture_made: bool, copies_recorded: bool) -> bool {
+    texture_made && copies_recorded
+}
+
+#[cfg(test)]
+mod publish_staged_show_tests {
+    use super::publish_staged_show;
+
+    #[test]
+    fn a_show_is_published_only_when_the_texture_and_its_copies_exist() {
+        assert!(publish_staged_show(true, true));
+        assert!(!publish_staged_show(false, true));
+        assert!(!publish_staged_show(true, false));
+        assert!(!publish_staged_show(false, false));
+    }
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -8867,6 +8886,8 @@ impl Host {
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         seen_idx.reserve(estimate);
         let mut shows = Vec::new();
+        let mut unpublished = Vec::new();
+        let mut blocked: FastSet<usize> = FastSet::default();
         let mut buffers = Vec::new();
         let mut gpu_holds = Vec::new();
         // Pre-resolve every op's texture index once in O(1) so wave-batched
@@ -8884,6 +8905,8 @@ impl Host {
                     buffers.push(buffer.clone());
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
                         resolved.push(ResolvedOp::Upload { op_idx, into: i });
+                    } else {
+                        blocked.insert(std::sync::Arc::as_ptr(into) as usize);
                     }
                 }
                 Op::GpuUpload { into, prepared, .. } => {
@@ -8891,6 +8914,8 @@ impl Host {
                     gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
                         resolved.push(ResolvedOp::GpuUpload { op_idx, into: i });
+                    } else {
+                        blocked.insert(std::sync::Arc::as_ptr(into) as usize);
                     }
                 }
                 Op::Copy { from, into, .. } => {
@@ -8899,11 +8924,18 @@ impl Host {
                         find(&mut seen, &mut seen_idx, into),
                     ) {
                         resolved.push(ResolvedOp::Copy { op_idx, from: f, into: i });
+                    } else {
+                        blocked.insert(std::sync::Arc::as_ptr(into) as usize);
                     }
                 }
                 Op::Shows { handle, hosted } => {
-                    let _ = find(&mut seen, &mut seen_idx, hosted);
-                    shows.push((*handle, hosted.clone()));
+                    let made = find(&mut seen, &mut seen_idx, hosted).is_some();
+                    let key = std::sync::Arc::as_ptr(hosted) as usize;
+                    if publish_staged_show(made, !blocked.contains(&key)) {
+                        shows.push((*handle, hosted.clone()));
+                    } else {
+                        unpublished.push((*handle, hosted.clone()));
+                    }
                 }
             }
         }
@@ -9068,6 +9100,7 @@ impl Host {
         for (_, hosted) in &shows {
             hosted.set_sent(number);
         }
+        crate::texevents::abandon_unpublished(&unpublished);
         crate::texevents::handles_sent(&shows);
         let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
         // Publish the card reads only after ExecuteCommandLists, including

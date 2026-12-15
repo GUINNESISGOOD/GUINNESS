@@ -72,6 +72,10 @@ The nearest useful historical comparison is Beta 2 versus Beta 3. Filtered to in
 
 Different drives and scene mixes still make this observational. Beta 1 ended before the first measured gameplay interval in the available log. Beta 2 logged a 209.46 ms mip drain in a 239.6 ms frame. Beta 3 logged 257.60 ms mip drain during a transition and 456.3 ms translation wait in a loading segment. Separate loading or menus from gameplay and distinguish translation wait, preparation, GPU fence wait, and display timing. When the user supplies a new test, align the route, settings, render resolution, FG state and warm/cold cache state where practical. Find the exact time at which the palms disappear and compare it with the indirect/pipeline diagnostics, not just average FPS.
 
+## Follow-up after cbc5718
+
+A staged mip `Shows` is published only when its host texture was created and every upload or copy into it in that drain was recorded. Otherwise the previous shown texture stays, and the failed waiting entry is dropped so a later change is not stuck behind it. The failure is still remembered by `Hosted::texture`, so the same allocation is not retried without a new source payload. Indirect mesh skips now log the pipeline key, mesh shader hash, frame, and whether creation failed, is still pending, or was never bound. This does not prove the palm-tree path is fixed. `cargo check --release -p larp-shader --tests --locked --target x86_64-pc-windows-msvc` succeeded. The same check for `larp-gpu` did not run to completion on this machine: the Windows SDK header `d3d12.h` is not installed here.
+
 ## Work remaining before calling the rewrite complete
 
 1. **Finish the command-lowering architecture.** The new replay representation and lifetime boundary are in use. The per-op lowering still delegates to existing draw and device handlers. Audit all recorded entry points, especially indirect mesh, render/depth views, enhanced barriers, copy/resolve, pipeline changes, reset/close, deferred releases, and abandoned recordings. Validate required ordering across graphics, compute, and upload work. Preserve address and lifetime contracts at every boundary.

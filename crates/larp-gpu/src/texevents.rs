@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -3166,6 +3166,37 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// Publish a drain's completed exchanges in queue order. Each handle
 /// advances only through the matching texture. Notify watchers outside
 /// the registry lock (larpcity/larp#5698).
+/// Drop staged exchanges whose host texture or source copy was not recorded.
+///
+/// The handle keeps the texture it already shows. A waiting entry for the
+/// failed change is removed so a later successful change is not stuck behind
+/// it. The shown entry is not replaced, and the failed texture is not marked
+/// sent.
+pub(crate) fn abandon_unpublished(failed: &[(u64, Arc<Hosted>)]) {
+    if failed.is_empty() {
+        return;
+    }
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    let n = SAID.fetch_add(failed.len() as u32, Relaxed);
+    if n < 16 {
+        tracing::warn!(
+            count = failed.len(),
+            "mips: kept the texture already shown; a staged change had no host texture or its source copy was not recorded"
+        );
+    }
+    with_registry(|r| {
+        for (handle, hosted) in failed {
+            let Some(waiting) = r.waiting.get_mut(handle) else { continue };
+            let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { continue };
+            let entry = waiting.remove(at);
+            entry.hosted.leave();
+            if waiting.is_empty() {
+                r.waiting.remove(handle);
+            }
+        }
+    });
+}
+
 pub(crate) fn handles_sent(sent: &[(u64, Arc<Hosted>)]) {
     if sent.is_empty() {
         return;

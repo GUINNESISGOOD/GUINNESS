@@ -912,6 +912,21 @@ pub(crate) fn unavailable_reason(this: This) -> &'static str {
     }
 }
 
+/// Key and mesh-shader hash for a skipped draw. Empty when `this` is not a pipeline.
+pub(crate) fn mesh_skip_label(this: This) -> String {
+    if this.is_null() || unsafe { (*this).table() } != FUNCTIONS.0.as_ptr() {
+        return "key none mesh -".to_owned();
+    }
+    let p = pipeline(this);
+    let mesh = p
+        .shaders
+        .iter()
+        .find(|s| s.stage == "mesh")
+        .map(|s| s.hash.as_str())
+        .unwrap_or("-");
+    format!("key {} mesh {mesh}", p.host.key())
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
