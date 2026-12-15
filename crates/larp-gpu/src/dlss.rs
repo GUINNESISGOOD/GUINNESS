@@ -1884,7 +1884,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             r.as_raw()
         });
 
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+        // The title mask takes priority below. Avoid a full-resolution
+        // color read and extra UAV write when that mask is already present.
+        let mask_source = if reactive.is_some() { None } else { color_res.as_ref() };
+        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, mask_source) {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {
