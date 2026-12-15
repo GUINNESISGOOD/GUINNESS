@@ -1,5 +1,12 @@
 # Guinness Launcher
 
+## 0.3.1
+
+- Request Ultra tree quality by default while respecting explicit settings. World distance remains at 1.2x by default.
+- Use the translated cloud density shader to investigate visible blocks. Preserve the original mip choice for point transitions and restricted or prefiltered samplers in automatic soft mode.
+- Cache decoded BCPack blocks on first use when at least 8 GiB of physical memory is available. The cache can grow to 2 GiB with at least 20 GiB available and shrinks under pressure.
+- Reduce repeated calculations in descriptor lookups, texture streaming and sampler setup.
+
 ## 0.3.0
 
 - Synchronize DLSS-G presentation on supported displays by default. Keep consecutive color guides separate and reset history on camera cuts and layout changes.
