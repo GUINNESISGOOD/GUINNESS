@@ -834,6 +834,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // Workers finish it; this frame skips the draw. One-time (lasting) pipelines
     // and startup still wait, so hair and the sky are not lost.
     if !startup_active() && !p.lasting() && !p.shaders.iter().any(|shader| shader.cull) {
+        // Give the worker a single short grace period for the entire frame.
+        // Never compile on the draw thread or block on optional variants.
+        if p.base.is_none() && p.made.get().is_none()
+            && (p.is_async_geometry() || p.shaders.iter().any(|s| s.stage == "mesh"))
+        {
+            static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+            let last = LAST.load(Ordering::Relaxed);
+            if (last == u64::MAX || frame > last)
+                && LAST.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            {
+                until_made(p, Duration::from_micros(800));
+            }
+        }
         return p.made.get()?.as_ref();
     }
     if p.shaders.iter().any(|shader| shader.cull) {
