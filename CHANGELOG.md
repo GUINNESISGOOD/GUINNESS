@@ -1,8 +1,8 @@
 # Guinness Launcher
 
-## 0.4.0-beta.7
+## 0.4.1
 
-- Grass and trees use the object draw distance. Tree quality is no longer forced up.
+- Trees and grass follow the draw distance with the same scale as everything else. No separate tree distance and no forced tree quality.
 
 ## 0.4.0-beta.6
 

@@ -996,10 +996,6 @@ unsafe fn default_tex_upgrades(block: *mut u8, opts: &[Opt]) {
 unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
     let distance = scale.unwrap_or(1.20).clamp(1.0, 2.0);
     set_draw_distance(distance);
-    let object_lod = opts.iter().find(|opt| opt.def.key == "lod_scale").and_then(|opt| {
-        let base = opt.title?;
-        (base.is_finite() && base > 0.0).then_some(base * distance)
-    });
     for o in opts {
         if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
             continue;
@@ -1011,10 +1007,8 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
             "lod_scale" if base.is_finite() && base > 0.0 => base * distance,
             // Reduce the apparent-size cutoff as the viewing radius increases.
             "small_cull_threshold" if base.is_finite() && base > 0.0 => base / distance,
-            // Grass and trees use the object distance. Their own base kept a longer range.
-            "grass_lod" if base.is_finite() && base > 0.0 => {
-                object_lod.unwrap_or(base * distance).clamp(0.10, 4.0)
-            }
+            // Same multiplier as object detail. No extra floor and no separate tree distance.
+            "grass_lod" if base.is_finite() && base > 0.0 => base * distance,
             _ => base,
         };
         // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
