@@ -350,6 +350,10 @@ fn fsr_version() -> String {
     })
 }
 
+pub(crate) fn requested() -> bool {
+    asked() != 0 || running().is_some()
+}
+
 /// What was asked for.
 fn asked() -> u32 {
     ASKED.load(Relaxed)

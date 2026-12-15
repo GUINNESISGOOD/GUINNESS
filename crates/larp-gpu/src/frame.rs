@@ -228,6 +228,15 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
+    let mut limit = limit;
+    if origin && limit >= clock_interval() && limit >= wait {
+        let start = Instant::now();
+        crate::host::pace_origin();
+        let elapsed = start.elapsed();
+        wait = wait.saturating_sub(elapsed);
+        limit = limit.saturating_sub(elapsed);
+        crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, elapsed.as_micros() as u64);
+    }
     let wait_us = wait.min(limit).as_micros() as u64;
     crate::framewaits::slept(wait_us);
     crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);

@@ -15394,6 +15394,22 @@ pub(crate) fn vsync_requested() -> bool {
             && crate::streamline::dlssg_vsync_supported() == Some(true))
 }
 
+/// Only absorb backpressure inside the existing frame wait. Never hold
+/// the presenter lock while waiting for the presentation queue.
+pub(crate) fn pace_origin() {
+    use std::os::windows::io::AsRawHandle;
+    if crate::dlssfg::requested() || crate::xefg::on() { return }
+    let Some(host) = HOST.get().and_then(Option::as_ref) else { return };
+    let event = {
+        let Ok(guard) = host.presenter.try_lock() else { return };
+        guard.as_ref().and_then(|p| p.latency.clone())
+    };
+    if let Some(event) = event {
+        // SAFETY: the owned handle is held throughout the bounded wait.
+        unsafe { WaitForSingleObject(HANDLE(event.as_raw_handle()), 3); }
+    }
+}
+
 pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
     if crate::streamline::active() && crate::dlssfg::dlss_wanted() {
         let supported = crate::streamline::dlssg_vsync_supported();
@@ -15405,6 +15421,8 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    creation_flags: DXGI_SWAP_CHAIN_FLAG,
+    latency: Option<std::sync::Arc<std::os::windows::io::OwnedHandle>>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -16185,7 +16203,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers(), width, height, format, p.creation_flags)
             };
             match resized {
                 Ok(()) => {
@@ -16459,7 +16477,7 @@ impl Host {
                 !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
                 Ordering::Relaxed,
             );
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -16478,10 +16496,35 @@ impl Host {
             {
                 intel
             } else {
-                factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?
+                let create = |d: &DXGI_SWAP_CHAIN_DESC1| {
+                    factory.CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, d, None, None)
+                };
+                if !crate::xefg::on() && !crate::dlssfg::requested() {
+                    desc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+                }
+                let base = swap_chain_flags().0 as u32;
+                let chain = match create(&desc) {
+                    Err(e) if desc.Flags != base => {
+                        tracing::warn!(error = %e, "Waitable presentation unavailable, using standard swap chain");
+                        desc.Flags = base;
+                        create(&desc)?
+                    }
+                    result => result?,
+                };
+                chain.cast::<IDXGISwapChain3>()?
             };
+            let creation_flags = DXGI_SWAP_CHAIN_FLAG(desc.Flags as i32);
+            let latency = if desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32 != 0
+                && swap_chain.SetMaximumFrameLatency(2).is_ok()
+            {
+                use std::os::windows::io::FromRawHandle;
+                let handle = swap_chain.GetFrameLatencyWaitableObject();
+                // SAFETY: DXGI transfers ownership of this handle to the caller.
+                (!handle.is_invalid()).then(|| std::sync::Arc::new(
+                    std::os::windows::io::OwnedHandle::from_raw_handle(handle.0)
+                ))
+            } else { None };
+            tracing::info!(waitable = latency.is_some(), "base frame queue pacing");
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
@@ -16531,6 +16574,8 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                creation_flags,
+                latency,
                 width,
                 height,
                 format,
