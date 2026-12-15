@@ -827,7 +827,7 @@ mod sampler {
                     Tone::Dim,
                 ));
                 if f.used > f.budget {
-                    rows.push(line("VRAM", "OVER BUDGET â€” Windows is paging", Tone::Fixed));
+                    rows.push(line("VRAM", "OVER BUDGET — Windows is paging", Tone::Fixed));
                 }
             }
             if Size::of(self.toggles) == Size::Simple {
@@ -927,7 +927,7 @@ mod sampler {
         }
     }
 
-    /// Formats 1â€“2 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
+    /// Formats 1–2 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
     fn framewarp_rows(fw: crate::framewarp::OverlayStats) -> Vec<(&'static str, String, Tone)> {
         let mut out = Vec::with_capacity(2);
         if fw.missing_dll {
