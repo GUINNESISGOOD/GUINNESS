@@ -1,5 +1,12 @@
 # Guinness Launcher
 
+## 0.4.2-beta.1
+
+- Reduce host-GPU fence waits and tighten completion handling so the CPU blocks less on GPU fences.
+- Cut command-submission overhead: fewer allocations and fewer tiny submission groups, batched root-state updates under one lock, and optimized pipeline binding.
+- Draw ordering, render resolution and VRAM targets are unchanged. In-game verification still outstanding.
+
+
 ## 0.4.1
 
 - Trees and grass follow the draw distance with the same scale as everything else. No separate tree distance and no forced tree quality.
