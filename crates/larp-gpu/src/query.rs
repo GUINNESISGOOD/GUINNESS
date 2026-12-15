@@ -346,7 +346,9 @@ fn finish(list: &crate::host::HostList, q: &Open) {
     }
     let why = if q.lost {
         Some(C_NO_SLOT)
-    } else if q.draws > 0 && q.recorded == 0 {
+    } else if q.recorded < q.draws {
+        // A partially recorded visibility proxy cannot prove occlusion.
+        // Match the existing fail-open policy for fully skipped draws.
         Some(C_NONE_DRAWN)
     } else {
         None
