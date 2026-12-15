@@ -967,6 +967,9 @@ unsafe fn surface_defaults(block: *mut u8, opts: &[Opt]) {
         let Some(base) = o.title.filter(|v| v.is_finite()) else { continue };
         let value = match o.def.key {
             "motion_blur_limit" if !custom_blur && base > 8.0 => 8.0,
+            // Use the least aggressive relief tier until the dark seams
+            // on shallow-angle pavement have been checked in game.
+            "pom_quality" if (1.0..=3.0).contains(&base) => 0.0,
             "water_reflection_res_x" if raise_reflections => 1024.0,
             "water_reflection_res_y" if raise_reflections => 512.0,
             "water_quality" | "water_lighting_quality" | "water_surface_wave_sim_quality"

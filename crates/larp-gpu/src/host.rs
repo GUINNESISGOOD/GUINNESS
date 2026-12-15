@@ -659,7 +659,7 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 }
 
 /// The commit headroom on the host in bytes: the memory the system could
-/// still hand out before the commit limit — RAM plus the pagefile — is
+/// still hand out before the commit limit â€” RAM plus the pagefile â€” is
 /// reached (`GlobalMemoryStatusEx`'s `ullAvailPageFile`). The other half
 /// of [`available_physical_ram`] for a caller that must not push a host
 /// into the pagefile: free physical RAM alone says nothing about the
@@ -13851,7 +13851,7 @@ impl HostList {
 
     /// Compact 16-byte aligned scratch allocation for raw `u32` table lists
     /// read through a whole-chunk `ByteAddressBuffer` SRV (`State::place`).
-    /// Cuts scratch consumption for small 1–16 word table lists by up to 16×,
+    /// Cuts scratch consumption for small 1â€“16 word table lists by up to 16Ã—,
     /// keeping a command list's tables in one chunk and avoiding cross-chunk copies.
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_words(&self, words: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
@@ -17219,12 +17219,12 @@ impl Host {
     /// is: the heap is new and made zeroed. The heap is counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
-    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64, origin: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
+            SizeInBytes: size.max(1).checked_add(origin)?,
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
@@ -17244,7 +17244,7 @@ impl Host {
         };
         crate::hostmem::heap(pool, &heap);
         crate::residency_priority::set_heap(&self.device, &heap, crate::residency_priority::Priority::Elevated);
-        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let buffer = self.uav_buffer_from(&heap, origin, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
     }
@@ -17260,6 +17260,7 @@ impl Host {
         &self,
         pool: Pool,
         size: u64,
+        origin: u64,
     ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
         if !crate::heapfeed::mapped_heap_allowed(self.card_mapped_supported()) {
             return None;
@@ -17268,7 +17269,7 @@ impl Host {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
+            SizeInBytes: size.max(1).checked_add(origin)?,
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
                 ..Default::default()
@@ -17283,7 +17284,7 @@ impl Host {
             tracing::warn!(size, "host buffers: no heap in card memory the CPU maps for an unordered-access buffer");
             return None;
         };
-        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let buffer = self.uav_buffer_from(&heap, origin, size)?;
         let read = D3D12_RANGE::default();
         let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
         // SAFETY: a live buffer in a CPU-visible heap; nothing read back:
