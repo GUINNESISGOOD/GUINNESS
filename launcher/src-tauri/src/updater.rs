@@ -91,12 +91,9 @@ impl Ord for SemVer {
                 (true, true) => Ordering::Equal,
                 (true, false) => Ordering::Greater,
                 (false, true) => Ordering::Less,
-                (false, false) => {
-                    let beta_number = |pre: &str| pre.strip_prefix("beta.")?.parse::<u64>().ok();
-                    match (beta_number(&self.pre), beta_number(&other.pre)) {
-                        (Some(a), Some(b)) => a.cmp(&b),
-                        _ => self.pre.cmp(&other.pre),
-                    }
+                (false, false) => match (channel_rank(&self.pre), channel_rank(&other.pre)) {
+                    (Some(a), Some(b)) => a.cmp(&b),
+                    _ => self.pre.cmp(&other.pre),
                 },
             })
     }
@@ -106,6 +103,19 @@ impl PartialOrd for SemVer {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// Numbered beta, then numbered release candidate. A stable version stays above both.
+fn channel_rank(pre: &str) -> Option<(u8, u64)> {
+    let (rank, rest) = if let Some(rest) = pre.strip_prefix("beta.") {
+        (0u8, rest)
+    } else if let Some(rest) = pre.strip_prefix("rc.") {
+        (1, rest)
+    } else {
+        return None;
+    };
+    let number = rest.parse().ok()?;
+    (number > 0).then_some((rank, number))
 }
 
 fn parse_semver(raw: &str) -> Option<SemVer> {
@@ -288,11 +298,12 @@ fn guinness_check(beta: bool) -> Result<UpdateInfo> {
         let releases: Vec<GitHubRelease> = serde_json::from_str(&body)?;
         let selected = releases.into_iter().filter_map(|release| {
             let version = parse_semver(&release.tag_name)?;
-            let numbered_beta = version.pre.strip_prefix("beta.")
-                .and_then(|number| number.parse::<u64>().ok())
-                .is_some_and(|number| number > 0);
             let eligible = !release.draft
-                && if release.prerelease { numbered_beta } else { version.pre.is_empty() };
+                && if release.prerelease {
+                    channel_rank(&version.pre).is_some()
+                } else {
+                    version.pre.is_empty()
+                };
             eligible.then_some((version, release))
         }).max_by(|a, b| a.0.cmp(&b.0));
         let Some((_, release)) = selected else { return Ok(none) };
@@ -797,6 +808,8 @@ mod tests {
         assert!(!is_newer("0.2.0", "0.2.0"));
         assert!(!is_newer("0.2.0", "0.1.9"));
         assert!(!is_newer("0.2.0", "0.2.0-rc.1"));
+        assert!(is_newer("0.4.0-beta.5", "0.4.0-rc.1"));
+        assert!(!is_newer("0.4.0-rc.1", "0.4.0-beta.5"));
         assert!(!is_newer("0.2.0", "not-a-version"));
     }
 

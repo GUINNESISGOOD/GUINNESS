@@ -1,5 +1,10 @@
 # Guinness Launcher
 
+## 0.4.0-rc.1
+
+- Release candidate. Grass and tree detail follow the same draw distance as the rest of the world.
+- The beta update channel also offers numbered release candidates.
+
 ## 0.4.0-beta.5
 
 - Package the translator rewrite for in-game testing. Replay storage, submission planning and shader dataflow from this branch are included.
