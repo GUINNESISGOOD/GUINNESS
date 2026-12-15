@@ -1328,11 +1328,8 @@ pub fn landed(into: Destination, ok: bool) {
 pub(crate) fn prepare_burst(ops: &[Op]) {
     // When ahead creation stops, even medium batches otherwise fall
     // entirely on the submitting thread. Only parallelize required work.
-    let min_batch = if crate::cardmem::under_pressure() || crate::cardmem::low_reserve() {
-        12
-    } else {
-        32
-    };
+    let pressured = crate::cardmem::under_pressure() || crate::cardmem::low_reserve();
+    let min_batch = if pressured { 12 } else { 24 };
     if ops.len() < min_batch {
         return;
     }
@@ -1394,7 +1391,7 @@ fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
 }
 
 /// Has `hosted`'s host texture made ahead of the drain that records its
-/// upload (`Host::mips_send`), on one dedicated thread. The hand-over is
+/// upload (`Host::mips_send`), on bounded background workers. The hand-over is
 /// `try_send`: the submitting thread never waits for a place in the queue.
 /// ported from larpcity/larp 3bb6c427
 fn made_ahead(hosted: &Arc<Hosted>) {
@@ -1404,9 +1401,27 @@ fn made_ahead(hosted: &Arc<Hosted>) {
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }
-    static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
-    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-ahead", EARLY_MOST as usize, make_early));
-    let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
+    static MAKERS: OnceLock<Vec<Ahead<Arc<Hosted>>>> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let makers = MAKERS.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let workers = if cpus >= 16 { 2 } else { 1 };
+        let queue_capacity = EARLY_MOST as usize / workers;
+        (0..workers)
+            .filter_map(|_| Ahead::start("larp-mips-ahead", queue_capacity, make_early))
+            .collect()
+    });
+    let mut given = Given::Stopped;
+    if !makers.is_empty() {
+        let first = NEXT.fetch_add(1, Relaxed) as usize % makers.len();
+        for maker in makers[first..].iter().chain(&makers[..first]) {
+            match maker.give(hosted.clone()) {
+                Given::Queued => { given = Given::Queued; break; }
+                Given::Full => given = Given::Full,
+                Given::Stopped => {}
+            }
+        }
+    }
     if given != Given::Queued {
         add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
         if given == Given::Full {

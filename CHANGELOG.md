@@ -1,5 +1,11 @@
 # Guinness Launcher
 
+## 0.4.0-beta.2
+
+- Reuse the DXGI memory budget sample for up to 50 ms across frame boundaries.
+- Allow two bounded texture-preparation workers on systems with at least 16 logical processors.
+- Begin parallel preparation of medium texture bursts earlier.
+
 ## 0.4.0-beta.1
 
 - Add an opt-in beta update channel for numbered GitHub prereleases.
