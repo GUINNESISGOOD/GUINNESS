@@ -756,7 +756,6 @@ pub(crate) struct Stored {
 pub(crate) enum ReadHit {
     Disk(Stored),
     Memory(std::sync::Arc<[u8]>),
-    Decoded(Vec<u8>),
 }
 
 impl ReadHit {
@@ -764,74 +763,13 @@ impl ReadHit {
         match self {
             Self::Disk(value) => value.bytes(),
             Self::Memory(value) => value,
-            Self::Decoded(value) => value,
         }
-    }
-}
-
-#[derive(Clone)]
-struct WarmBlock {
-    bytes: std::sync::Arc<[u8]>,
-    original: usize,
-}
-
-impl WarmBlock {
-    fn len(&self) -> usize { self.bytes.len() }
-
-    fn unpack(&self) -> Option<ReadHit> {
-        if self.original == self.len() {
-            return Some(ReadHit::Memory(self.bytes.clone()));
-        }
-        let mut output = Vec::new();
-        output.try_reserve_exact(self.original).ok()?;
-        output.resize(self.original, 0);
-        let (decoded, status) = zlib_rs::decompress_slice(&mut output, &self.bytes, Default::default());
-        if status != zlib_rs::ReturnCode::Ok || decoded.len() != self.original {
-            return None;
-        }
-        Some(ReadHit::Decoded(output))
-    }
-}
-
-static SAVED: AtomicU64 = AtomicU64::new(0);
-static UNPACKED: AtomicU64 = AtomicU64::new(0);
-
-fn compress_later(key: Key, bytes: &std::sync::Arc<[u8]>) {
-    use std::sync::{Arc, Weak, mpsc};
-    type Job = (Key, Weak<[u8]>);
-    static WORKER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
-    if !(64 << 10..=1 << 20).contains(&bytes.len()) { return }
-    let sender = WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Job>(16);
-        std::thread::Builder::new().name("bcpack-compress".into()).spawn(move || {
-            let mut buffer = Vec::new();
-            for (key, source) in rx {
-                let Some(raw) = source.upgrade() else { continue };
-                // Skip blocks that cannot save at least a quarter of their size.
-                buffer.resize(raw.len() * 3 / 4, 0);
-                let config = zlib_rs::DeflateConfig { level: 1, ..Default::default() };
-                let (packed, status) = zlib_rs::compress_slice(&mut buffer, &raw, config);
-                if status != zlib_rs::ReturnCode::Ok { continue }
-                let replacement = Arc::<[u8]>::from(&*packed);
-                let Ok(mut cache) = warm_blocks().try_lock() else { continue };
-                let Some((_, block)) = cache.entries.get_mut(&key) else { continue };
-                if !Arc::ptr_eq(&block.bytes, &raw) { continue }
-                let saved = raw.len() - replacement.len();
-                block.bytes = replacement;
-                cache.size -= saved;
-                SAVED.fetch_add(saved as u64, Relaxed);
-            }
-        }).ok()?;
-        Some(tx)
-    });
-    if let Some(tx) = sender {
-        let _ = tx.try_send((key, std::sync::Arc::downgrade(bytes)));
     }
 }
 
 #[derive(Default)]
 struct WarmBlocks {
-    entries: std::collections::HashMap<Key, (Box<str>, WarmBlock)>,
+    entries: std::collections::HashMap<Key, (Box<str>, std::sync::Arc<[u8]>)>,
     order: std::collections::VecDeque<Key>,
     recent: std::collections::HashSet<Key>,
     history: std::collections::VecDeque<Key>,
@@ -887,12 +825,10 @@ fn warm_limit() -> usize {
         // Free large allocations outside the worker lock.
         drop(retired);
         let hits = RAM_HITS.swap(0, Relaxed);
-        let saved_bytes = SAVED.swap(0, Relaxed);
-        let decoded_hits = UNPACKED.swap(0, Relaxed);
-        if hits > 0 || saved_bytes > 0 {
+        if hits > 0 {
             let bytes = RAM_BYTES.swap(0, Relaxed);
             let resident = warm_blocks().try_lock().ok().map(|cache| cache.size);
-            tracing::info!(hits, bytes, saved_bytes, decoded_hits, resident = ?resident, "BCPack RAM cache interval");
+            tracing::info!(hits, bytes, resident = ?resident, "BCPack RAM cache interval");
         }
     }
     LIMIT.load(Relaxed) as usize
@@ -932,10 +868,7 @@ impl Wanted<'_> {
         }
         cache.size += bytes.len();
         cache.order.push_back(self.key);
-        let block = WarmBlock { original: bytes.len(), bytes: data.clone() };
-        cache.entries.insert(self.key, (self.file.path.clone(), block));
-        drop(cache);
-        compress_later(self.key, &data);
+        cache.entries.insert(self.key, (self.file.path.clone(), data));
     }
 }
 
@@ -1014,15 +947,10 @@ impl Wanted<'_> {
                 let (path, block) = cache.entries.get(&self.key)?;
                 (path == &self.file.path).then(|| block.clone())
             });
-            // Validate the zlib stream and exact length outside the cache lock.
-            // A failed decode falls through to the verified disk record.
-            if let Some(block) = cached {
-                if let Some(hit) = block.unpack() {
-                    RAM_HITS.fetch_add(1, Relaxed);
-                    RAM_BYTES.fetch_add(block.original as u64, Relaxed);
-                    if block.original != block.len() { UNPACKED.fetch_add(1, Relaxed); }
-                    return Some(hit);
-                }
+            if let Some(data) = cached {
+                RAM_HITS.fetch_add(1, Relaxed);
+                RAM_BYTES.fetch_add(data.len() as u64, Relaxed);
+                return Some(ReadHit::Memory(data));
             }
         }
         let hit = self.get_from(store)?;
