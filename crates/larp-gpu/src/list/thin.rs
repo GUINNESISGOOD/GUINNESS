@@ -181,21 +181,59 @@ fn release_refs(refs: Vec<usize>) {
 #[derive(Default)]
 struct ReplayChunk {
     words: Vec<u64>,
+    records: Vec<CommandRecord>,
     uploads: Vec<Option<Upload>>,
 }
 
 impl ReplayChunk {
     fn with_buffer(words: Vec<u64>) -> Self {
-        Self { words, uploads: Vec::new() }
+        Self { words, records: take_record_buffer(), uploads: Vec::new() }
     }
 
     fn is_empty(&self) -> bool {
-        self.words.is_empty()
+        self.records.is_empty() && self.words.is_empty()
     }
 
     fn len(&self) -> usize {
-        self.words.len()
+        self.words.len() + self.records.len()
     }
+
+    fn record(&mut self, opcode: u64, words: usize) {
+        let opcode = u32::try_from(opcode)
+            .unwrap_or_else(|_| crate::host::fail(format_args!("invalid replay opcode")));
+        let words = u32::try_from(words)
+            .unwrap_or_else(|_| crate::host::fail(format_args!("replay payload is too large")));
+        self.records.push(CommandRecord { opcode, words });
+    }
+}
+
+/// A recording's command boundaries are independent of its payload arena.
+#[derive(Clone, Copy)]
+struct CommandRecord {
+    opcode: u32,
+    words: u32,
+}
+
+thread_local! {
+    static RECORD_BUFFERS: std::cell::RefCell<Vec<Vec<CommandRecord>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_record_buffer() -> Vec<CommandRecord> {
+    RECORD_BUFFERS.try_with(|buffers| buffers.borrow_mut().pop()).ok().flatten().unwrap_or_default()
+}
+
+fn recycle_record_buffer(records: &mut Vec<CommandRecord>) {
+    if records.capacity() == 0 || records.capacity() > 16 * CHUNK {
+        return;
+    }
+    let _ = RECORD_BUFFERS.try_with(|buffers| {
+        let mut buffers = buffers.borrow_mut();
+        if buffers.len() < TLS_WORDS_MAX {
+            records.clear();
+            buffers.push(std::mem::take(records));
+        }
+    });
 }
 
 /// What a title list keeps: the recording being written and its words not
@@ -253,6 +291,7 @@ impl Front {
         }
         self.chunk.uploads.clear();
         self.chunk.words.clear();
+        self.chunk.records.clear();
         self.last_ref = 0;
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
@@ -265,6 +304,9 @@ impl Front {
         self.leave();
         if self.chunk.words.capacity() == 0 {
             self.chunk.words = take_word_buf();
+        }
+        if self.chunk.records.capacity() == 0 {
+            self.chunk.records = take_record_buffer();
         }
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
@@ -280,9 +322,9 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.chunk.words.push(op | (args.len() as u64) << 16);
+        self.chunk.record(op, args.len());
         self.chunk.words.extend_from_slice(args);
-        if self.chunk.words.len() >= chunk() {
+        if self.chunk.len() >= chunk() {
             self.hand_over();
         }
     }
@@ -299,7 +341,6 @@ impl Front {
             return;
         }
         let at = self.chunk.words.len();
-        self.chunk.words.push(0);
         self.chunk.words.extend_from_slice(args);
         for blob in blobs {
             let from = self.chunk.words.len();
@@ -309,16 +350,15 @@ impl Front {
                 std::ptr::copy_nonoverlapping(blob.as_ptr(), self.chunk.words.as_mut_ptr().add(from).cast(), blob.len())
             };
         }
-        let len = (self.chunk.words.len() - at - 1) as u64;
-        self.chunk.words[at] = op | len << 16;
-        if self.chunk.words.len() >= chunk() {
+        self.chunk.record(op, self.chunk.words.len() - at);
+        if self.chunk.len() >= chunk() {
             self.hand_over();
         }
     }
 
     fn hand_over(&mut self) {
         let Some(recording) = &self.recording else { return };
-        if self.chunk.words.is_empty() {
+        if self.chunk.is_empty() {
             return;
         }
         // Closed fronts will not record again until `begin()`; leave them empty
@@ -461,6 +501,9 @@ fn take_word_buf() -> Vec<u64> {
 }
 
 fn give_back(mut chunks: Vec<ReplayChunk>) {
+    for chunk in &mut chunks {
+        recycle_record_buffer(&mut chunk.records);
+    }
     recycle_words(chunks.iter_mut().map(|chunk| &mut chunk.words), &WORDS);
 }
 
@@ -2289,16 +2332,17 @@ extern "system" fn copy_texture_region_x(
 // ---------------------------------------------------------------------------
 // The calls made of the words.
 
-/// Both translation and abandonment must skip complete payloads, including
-/// inline data that happens to look like an upload command.
-#[inline]
-fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
-    std::iter::from_fn(move || {
-        let (&header, rest) = stream.split_first()?;
-        let (args, next) = rest.split_at_checked((header >> 16) as usize)
-            .unwrap_or_else(|| crate::host::fail(format_args!("truncated command recording")));
-        stream = next;
-        Some((header & 0xffff, args))
+/// Walk the command table while borrowing aligned slices from the payload arena.
+fn commands<'a>(
+    records: &'a [CommandRecord],
+    words: &'a [u64],
+) -> impl Iterator<Item = (u64, &'a [u64])> {
+    let mut remaining = words;
+    records.iter().map(move |record| {
+        let (payload, tail) = remaining.split_at_checked(record.words as usize)
+            .unwrap_or_else(|| crate::host::fail(format_args!("truncated replay payload")));
+        remaining = tail;
+        (u64::from(record.opcode), payload)
     })
 }
 
@@ -2308,7 +2352,7 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
 fn translate(list: This, chunk: &mut ReplayChunk, abandoned: &AtomicBool) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
-    for (op, w) in commands(&chunk.words) {
+    for (op, w) in commands(&chunk.records, &chunk.words) {
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
@@ -2584,7 +2628,11 @@ mod scheduler_tests {
             {
                 let mut inner = held(&rec.inner);
                 inner.scheduled = true;
-                inner.chunks.push(ReplayChunk::with_buffer(if whole { vec![CLOSE] } else { vec![] }));
+                let mut chunk = ReplayChunk::default();
+                if whole {
+                    chunk.record(CLOSE, 0);
+                }
+                inner.chunks.push(chunk);
                 inner.advance(&rec.handed);
             }
             std::thread::scope(|scope| {
@@ -2893,7 +2941,7 @@ mod chunk_tests {
             assert!(!inner.scheduled && !inner.has_pending());
             assert_eq!(inner.finished, 1);
             assert_eq!(inner.chunks[0].words.as_ptr(), words);
-            assert_eq!(inner.chunks[0].words[0] & 0xffff, RESET);
+            assert_eq!(u64::from(inner.chunks[0].records[0].opcode), RESET);
             inner.scheduled = true;
         }
         front.close();
