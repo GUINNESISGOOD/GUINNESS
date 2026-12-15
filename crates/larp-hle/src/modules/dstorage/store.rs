@@ -838,10 +838,15 @@ struct WarmBlocks {
     size: usize,
 }
 
+static LIMIT: AtomicU64 = AtomicU64::new(0);
+
+fn warm_limit_snapshot() -> usize {
+    LIMIT.load(Relaxed) as usize
+}
+
 fn warm_limit() -> usize {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    static LIMIT: AtomicU64 = AtomicU64::new(0);
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
     let next = NEXT.load(Relaxed);
@@ -851,17 +856,23 @@ fn warm_limit() -> usize {
             ..Default::default()
         };
         // SAFETY: the length describes the full writable Windows structure.
-        let limit = if unsafe { GlobalMemoryStatusEx(&mut mem) } == 0 { 0 }
-            else { match mem.ullAvailPhys >> 30 {
-                0..=3 => 0,
-                4..=7 => 128 << 20,
-                8..=11 => 512 << 20,
-                12..=19 => 1024 << 20,
-                _ => 2048 << 20,
-            }};
+        let valid = unsafe { GlobalMemoryStatusEx(&mut mem) } != 0;
+        let available = mem.ullAvailPhys.min(mem.ullAvailPageFile);
+        let old = LIMIT.load(Relaxed);
+        // Keep a small return cache below 4 GiB. Require additional free
+        // space before regrowing so a cache fill cannot flip the tier back.
+        let mut limit = 0;
+        if valid {
+            for (threshold, capacity) in [(2u64, 32u64), (3, 64), (4, 128), (8, 512), (12, 1024), (20, 2048)] {
+                let bytes = capacity << 20;
+                let margin = if old != 0 && bytes > old { bytes - old } else { 0 };
+                if available >= (threshold << 30) + margin { limit = bytes; }
+            }
+        }
         let previous = LIMIT.swap(limit, Relaxed);
         if previous != limit {
-            tracing::info!(limit_mib = limit >> 20, "BCPack RAM budget");
+            tracing::info!(limit_mib = limit >> 20, available_mib = mem.ullAvailPhys >> 20,
+                commit_headroom_mib = mem.ullAvailPageFile >> 20, "BCPack RAM budget");
         }
         let mut retired = Vec::new();
         if let Ok(mut cache) = warm_blocks().try_lock() {
@@ -910,7 +921,8 @@ impl Wanted<'_> {
         let data = std::sync::Arc::<[u8]>::from(bytes);
         let mut retired = Vec::new();
         let Ok(mut cache) = warm_blocks().try_lock() else { return };
-        if cache.entries.contains_key(&self.key) { return }
+        let limit = limit.min(warm_limit_snapshot());
+        if bytes.len() > limit || cache.entries.contains_key(&self.key) { return }
         while cache.size + bytes.len() > limit || cache.entries.len() >= 16384 {
             let Some(old) = cache.order.pop_front() else { break };
             if let Some((_, block)) = cache.entries.remove(&old) {
