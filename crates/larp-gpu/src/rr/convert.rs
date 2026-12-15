@@ -127,15 +127,26 @@ void main(uint3 id : SV_DispatchThreadID) {
         hit_in.GetDimensions(hit_size.x, hit_size.y);
         hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
     }
+    float4 normal_texel = normals_in[id.xy];
+    float3 albedo = albedo_in[id.xy].rgb;
+    float3 specular = specular_in[id.xy].rgb;
+    float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+#if GLOSS
+    roughness = 1.0 - roughness;
+#endif
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
         float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
         float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+        // Reflections can travel independently of surface velocity. Limit
+        // history rejection on ordinary highlights to avoid sparkling.
+        float bright = saturate((luma - 4.0) / 12.0) * 0.85;
+        float gloss = 1.0 - smoothstep(0.10, 0.45, roughness);
+        float strength = max(specular.r, max(specular.g, specular.b));
+        float highlight = smoothstep(0.2, 1.5, luma);
+        float reflected = gloss * saturate(strength * 8.0) * highlight;
+        reactive_out[id.xy] = max(bright, isfinite(reflected) ? 0.30 * reflected : 0.0);
     }
-    float4 normal_texel = normals_in[id.xy];
-    float3 albedo = albedo_in[id.xy].rgb;
-    float3 specular = specular_in[id.xy].rgb;
     if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
@@ -149,10 +160,6 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
     float length_squared = dot(n, n);
     n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
-    float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
-#if GLOSS
-    roughness = 1.0 - roughness;
-#endif
 #if SPECULAR == 2
     float3 x2 = specular * specular;
     specular = x2 * (2.0 - x2);
