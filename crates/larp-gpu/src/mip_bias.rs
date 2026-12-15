@@ -44,6 +44,7 @@ const MAX_OFFSET: f32 = 16.0;
 /// The scene's width over the display's width while DLSS/FSR is active, as f32
 /// bits (`0`: upscaler off or unknown). Updated by `crate::dlss` via [`set_scale`].
 static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
+static SAMPLER_OFFSET: AtomicU32 = AtomicU32::new(0);
 /// Set once the one-time histogram summary has been logged so steady-state
 /// sampler creation never touches the stats mutex.
 static SUMMARISED: AtomicBool = AtomicBool::new(false);
@@ -89,7 +90,10 @@ fn mode() -> Mode {
 /// upscaler is active, or `None` when off.
 pub(crate) fn set_scale(ratio: Option<f32>) {
     let bits = ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(0, f32::to_bits);
-    RENDER_RATIO.store(bits, Relaxed);
+    if RENDER_RATIO.load(Relaxed) != bits {
+        SAMPLER_OFFSET.store(offset(mode(), ratio).to_bits(), Relaxed);
+        RENDER_RATIO.store(bits, Relaxed);
+    }
 }
 
 fn render_ratio() -> Option<f32> {
@@ -231,8 +235,10 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     if mode == Mode::Off {
         return desc;
     }
-    let ratio = render_ratio();
-    let mut delta = offset(mode, ratio);
+    let mut delta = match mode {
+        Mode::Offset(value) => offset(Mode::Offset(value), None),
+        _ => f32::from_bits(SAMPLER_OFFSET.load(Relaxed)),
+    };
     // A title sampler can already compensate for upscaling. Apply only
     // the missing part of the automatic negative bias on those samplers.
     if mode == Mode::AutoSoft && delta < 0.0 {
@@ -252,6 +258,7 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     let first = *stats.first.get_or_insert_with(Instant::now);
     if !stats.announced {
         stats.announced = true;
+        let ratio = render_ratio();
         tracing::info!(
             "LARP_MIP_BIAS: {}; offset now {:+.3} (render/display {})",
             describe(mode),
