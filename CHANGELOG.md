@@ -1,5 +1,9 @@
 # Guinness Launcher
 
+## 0.4.0-beta.5
+
+- Package the translator rewrite for in-game testing. Replay storage, submission planning and shader dataflow from this branch are included.
+
 ## 0.4.0-beta.4
 
 - Rework submission-batch scheduling and indirect-command validation.
