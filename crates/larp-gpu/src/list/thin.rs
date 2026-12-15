@@ -95,6 +95,7 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+mod replay;
 mod trace;
 use trace::RecordingTrace;
 
@@ -372,7 +373,7 @@ impl Front {
         let refs = std::mem::take(&mut self.refs);
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push(words);
+            inner.pending.push_back(words);
             inner.advance_by(&recording.handed_words, word_count);
             inner.advance(&recording.handed);
             if !refs.is_empty() {
@@ -959,10 +960,10 @@ pub(crate) struct Recording {
 #[derive(Default)]
 struct Inner {
     trace: Option<Arc<RecordingTrace>>,
-    /// Keep translated chunks in front of the pending ones. Commands can
-    /// name places in their buffers until CLOSE.
-    chunks: Vec<ReplayChunk>,
-    finished: usize,
+    /// Chunks published by the recorder and waiting for their one worker.
+    pending: VecDeque<ReplayChunk>,
+    /// Retain translated payload storage until the back list closes.
+    completed: Vec<ReplayChunk>,
     /// COM objects (`This`) pinned via `AddRef` for the duration of this
     /// recording; released after `CLOSE` finishes translating or on `Drop`.
     refs: Vec<usize>,
@@ -999,44 +1000,31 @@ impl Inner {
     }
 
     fn has_pending(&self) -> bool {
-        self.finished < self.chunks.len()
+        !self.pending.is_empty()
     }
 
-    /// The one scheduled translator takes a chunk out while the front can
-    /// append more. Moving the Vec leaves the command words at the same address.
     fn next_chunk(&mut self) -> Option<ReplayChunk> {
-        self.chunks.get_mut(self.finished).map(std::mem::take)
+        self.pending.pop_front()
     }
 
-    fn finish_chunk(&mut self, words: ReplayChunk) {
-        debug_assert!(self.chunks[self.finished].is_empty());
-        self.chunks[self.finished] = words;
-        self.finished += 1;
+    fn finish_chunk(&mut self, chunk: ReplayChunk) {
+        self.completed.push(chunk);
     }
 
     fn take_finished(&mut self) -> Vec<ReplayChunk> {
-        let mut chunks = std::mem::take(&mut self.chunks);
-        let finished = std::mem::take(&mut self.finished);
-        // CLOSE normally ends the stream. Leave any later chunks queued.
-        if finished < chunks.len() {
-            self.chunks = chunks.split_off(finished);
-        }
-        chunks
+        std::mem::take(&mut self.completed)
     }
 
     fn take_all(&mut self) -> Vec<ReplayChunk> {
-        let mut chunks = std::mem::take(&mut self.chunks);
-        let finished = std::mem::take(&mut self.finished);
-        if finished < chunks.len() {
-            // As before, return pending buffers before translated ones. A
-            // panicking translator has already dropped its in-flight buffer.
-            chunks.rotate_left(finished);
-            if chunks[0].is_empty() {
-                chunks.remove(0);
-            }
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return self.take_finished();
         }
+        let mut chunks: Vec<_> = pending.into();
+        chunks.append(&mut self.completed);
         chunks
     }
+
 }
 
 impl Recording {
@@ -1295,7 +1283,7 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
-            let (calls, closed) = translate(back, &mut chunk, &self.abandoned);
+            let (calls, closed) = replay::translate(back, &mut chunk, &self.abandoned);
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
             }
@@ -2329,153 +2317,6 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
-// ---------------------------------------------------------------------------
-// The calls made of the words.
-
-/// Walk the command table while borrowing aligned slices from the payload arena.
-fn commands<'a>(
-    records: &'a [CommandRecord],
-    words: &'a [u64],
-) -> impl Iterator<Item = (u64, &'a [u64])> {
-    let mut remaining = words;
-    records.iter().map(move |record| {
-        let (payload, tail) = remaining.split_at_checked(record.words as usize)
-            .unwrap_or_else(|| crate::host::fail(format_args!("truncated replay payload")));
-        remaining = tail;
-        (u64::from(record.opcode), payload)
-    })
-}
-
-/// Makes the calls of a stream on `list`: how many, and whether the last
-/// one closed it. A recording let go of passes its calls over (all but
-/// its reset and close, and the upload blocks it took).
-fn translate(list: This, chunk: &mut ReplayChunk, abandoned: &AtomicBool) -> (u64, bool) {
-    let (mut calls, mut closed) = (0, false);
-    let mut skip = abandoned.load(Acquire);
-    for (op, w) in commands(&chunk.records, &chunk.words) {
-        calls += 1;
-        if calls % 64 == 0 {
-            skip = abandoned.load(Acquire);
-        }
-        if op == UPLOAD {
-            let upload = w.first().and_then(|&index| chunk.uploads.get_mut(index as usize))
-                .and_then(Option::take)
-                .unwrap_or_else(|| crate::host::fail(format_args!("invalid upload in replay chunk")));
-            let Upload { block, place, size, .. } = upload;
-            // SAFETY: a list of ours, which this thread translates.
-            let back = unsafe { &mut *list.cast_mut().cast::<List>() };
-            back.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
-            if back.host.is_some() && !skip {
-                back.state.lock().unwrap_or_else(|e| e.into_inner()).upload_block(place, size);
-            }
-            continue;
-        }
-        if skip && op != CLOSE && op != RESET {
-            continue;
-        }
-        if run_plain(op, list, w) {
-            continue;
-        }
-        let n = w.first().map_or(0, |&n| n as usize);
-        match op {
-            RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
-            }
-            CLOSE => {
-                super::close(list);
-                closed = true;
-            }
-            BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
-            }
-            BARRIER_GROUPS => {
-                let carried = w.get(1) == Some(&1);
-                if !carried {
-                    super::barrier_groups(list, n as u32, std::ptr::null());
-                    continue;
-                }
-                let mut groups = smallvec::SmallVec::<[Group; 8]>::with_capacity(n);
-                let mut from = 2 + n;
-                for k in 0..n {
-                    let head = w[2 + k];
-                    let (kind, count) = (head as u32, (head >> 32) as u32);
-                    let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
-                    groups.push(Group { kind, count, records: at(w, from, bytes) });
-                    from += bytes.div_ceil(8);
-                }
-                super::barrier_groups(list, n as u32, groups.as_ptr().cast());
-            }
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
-            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            TABLE => {
-                let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
-                let (handle, layout) = (w[1], noted.then_some(w[2]));
-                with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
-            }
-            ROOT_VIEW => {
-                let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
-                let (address, size) = (w[1], w[2]);
-                with_state(list, |_, s| s.set_view(compute, slot, address, size));
-            }
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
-            VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-            }
-            TARGETS => {
-                let mut handles = [0u64; 8];
-                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
-                    if w[1] >> k & 1 != 0 {
-                        *h = place(k);
-                    }
-                }
-                let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
-            }
-            CLEAR_RTV => {
-                super::clear_rtv(list, w[1..].as_ptr() as u64, at_or(w, 1 + RECORD), n as u32, at(w, 1 + RECORD + 2, n));
-            }
-            CLEAR_DSV => {
-                super::clear_dsv(
-                    list,
-                    w[3..].as_ptr() as u64,
-                    w[1] as u32,
-                    Word::unword(w[2]),
-                    (w[1] >> 32) as u8,
-                    n as u32,
-                    at(w, 3 + RECORD, n),
-                );
-            }
-            COPY_TEXTURE => {
-                let step = size_of::<CopyLocation>().div_ceil(8);
-                let boxed = (w[1] >> 32) as usize;
-                super::copy_texture_region(
-                    list,
-                    at_or(w, 2),
-                    w[0] as u32,
-                    (w[0] >> 32) as u32,
-                    w[1] as u32,
-                    at_or(w, 2 + step),
-                    at(w, 2 + 2 * step, boxed),
-                );
-            }
-            _ => {}
-        }
-    }
-    (calls, closed)
-}
-
 /// The table of a list whose calls are written down: that of the others
 /// with the methods that record replaced (slots as in [`super::METHODS`]).
 pub(super) const fn table(newer: bool) -> [*const (); 160] {
@@ -2632,7 +2473,7 @@ mod scheduler_tests {
                 if whole {
                     chunk.record(CLOSE, 0);
                 }
-                inner.chunks.push(chunk);
+                inner.pending.push_back(chunk);
                 inner.advance(&rec.handed);
             }
             std::thread::scope(|scope| {
@@ -2688,7 +2529,7 @@ mod scheduler_tests {
         let mut queue = VecDeque::from([other.clone()]);
         let mut inner = held(&active.inner);
         inner.scheduled = true;
-        inner.chunks.extend([vec![0], vec![11], vec![22]].map(ReplayChunk::with_buffer));
+        inner.pending.extend([vec![0], vec![11], vec![22]].map(ReplayChunk::with_buffer));
         let first = inner.next_chunk().unwrap();
         inner.finish_chunk(first);
         assert!(inner.has_pending());
@@ -2875,11 +2716,11 @@ mod chunk_tests {
     #[test]
     fn appending_during_translation_preserves_order_and_word_addresses() {
         let mut inner = Inner::default();
-        inner.chunks.push(ReplayChunk::with_buffer(vec![0]));
+        inner.pending.push_back(ReplayChunk::with_buffer(vec![0]));
         let first = inner.next_chunk().unwrap();
         let words = first.words.as_ptr();
         for i in 1..=128 {
-            inner.chunks.push(ReplayChunk::with_buffer(vec![i]));
+            inner.pending.push_back(ReplayChunk::with_buffer(vec![i]));
         }
         inner.finish_chunk(first);
         for i in 1..=128 {
@@ -2888,34 +2729,34 @@ mod chunk_tests {
             inner.finish_chunk(next);
         }
         assert!(inner.next_chunk().is_none());
-        let slots = inner.chunks.as_ptr();
+        let slots = inner.completed.as_ptr();
         let kept = inner.take_finished();
         assert_eq!(kept.as_ptr(), slots);
         assert_eq!(kept.len(), 129);
         assert_eq!(kept[0].words.as_ptr(), words);
         assert_eq!(kept[128].words, [128]);
-        assert!(inner.chunks.is_empty());
-        assert_eq!(inner.finished, 0);
+        assert!(inner.pending.is_empty());
+        assert!(inner.completed.is_empty());
     }
 
     #[test]
     fn close_recycles_only_the_completed_prefix() {
         let mut inner = Inner::default();
-        inner.chunks.extend([vec![1], vec![2], vec![3]].map(ReplayChunk::with_buffer));
+        inner.pending.extend([vec![1], vec![2], vec![3]].map(ReplayChunk::with_buffer));
         let first = inner.next_chunk().unwrap();
         inner.finish_chunk(first);
         assert_eq!(inner.take_finished().into_iter().map(|chunk| chunk.words).collect::<Vec<_>>(), [vec![1]]);
         let second = inner.next_chunk().unwrap();
         assert_eq!(second.words, [2]);
         inner.finish_chunk(second);
-        inner.chunks.push(ReplayChunk::with_buffer(vec![4]));
+        inner.pending.push_back(ReplayChunk::with_buffer(vec![4]));
         assert_eq!(inner.take_all().into_iter().map(|chunk| chunk.words).collect::<Vec<_>>(), [vec![3], vec![4], vec![2]]);
     }
 
     #[test]
     fn drop_skips_the_slot_of_a_lost_chunk() {
         let mut inner = Inner::default();
-        inner.chunks.extend([vec![1], vec![2], vec![3]].map(ReplayChunk::with_buffer));
+        inner.pending.extend([vec![1], vec![2], vec![3]].map(ReplayChunk::with_buffer));
         let first = inner.next_chunk().unwrap();
         inner.finish_chunk(first);
         drop(inner.next_chunk().unwrap());
@@ -2939,9 +2780,9 @@ mod chunk_tests {
         {
             let mut inner = held(&recording.inner);
             assert!(!inner.scheduled && !inner.has_pending());
-            assert_eq!(inner.finished, 1);
-            assert_eq!(inner.chunks[0].words.as_ptr(), words);
-            assert_eq!(u64::from(inner.chunks[0].records[0].opcode), RESET);
+            assert_eq!(inner.completed.len(), 1);
+            assert_eq!(inner.completed[0].words.as_ptr(), words);
+            assert_eq!(u64::from(inner.completed[0].records[0].opcode), RESET);
             inner.scheduled = true;
         }
         front.close();
@@ -2953,8 +2794,8 @@ mod chunk_tests {
         assert!(recording.done());
         let inner = held(&recording.inner);
         assert!(inner.closed && !inner.scheduled);
-        assert!(inner.chunks.is_empty());
-        assert_eq!(inner.finished, 0);
+        assert!(inner.pending.is_empty());
+        assert!(inner.completed.is_empty());
     }
 }
 
