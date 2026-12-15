@@ -1009,14 +1009,8 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
             "tree_quality" if (0.0..=3.0).contains(&base) => 3.0,
             // Reduce the apparent-size cutoff as the viewing radius increases.
             "small_cull_threshold" if base.is_finite() && base > 0.0 => base / distance,
-            // Preserve the established foliage range when extending the world.
-            "grass_lod" => {
-                if base > 0.0 {
-                    (base * distance.max(1.5)).clamp(0.10, 4.0)
-                } else {
-                    base
-                }
-            }
+            // Same viewing radius as object detail. A higher floor drew trees and grass farther than the world.
+            "grass_lod" if base.is_finite() && base > 0.0 => (base * distance).clamp(0.10, 4.0),
             _ => base,
         };
         // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
