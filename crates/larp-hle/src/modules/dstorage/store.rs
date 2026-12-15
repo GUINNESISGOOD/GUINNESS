@@ -769,7 +769,7 @@ impl ReadHit {
 
 #[derive(Default)]
 struct WarmBlocks {
-    entries: std::collections::HashMap<Key, (Box<str>, std::sync::Arc<[u8]>)>,
+    entries: std::collections::HashMap<Key, (Box<str>, std::sync::Arc<[u8]>, bool)>,
     order: std::collections::VecDeque<Key>,
     recent: std::collections::HashSet<Key>,
     history: std::collections::VecDeque<Key>,
@@ -817,7 +817,7 @@ fn warm_limit() -> usize {
         if let Ok(mut cache) = warm_blocks().try_lock() {
             while cache.size > limit as usize {
                 let Some(key) = cache.order.pop_front() else { break };
-                if let Some((_, block)) = cache.entries.remove(&key) {
+                if let Some((_, block, _)) = cache.entries.remove(&key) {
                     cache.size -= block.len();
                     retired.push(block);
                 }
@@ -862,14 +862,20 @@ impl Wanted<'_> {
         if bytes.len() > limit || cache.entries.contains_key(&self.key) { return }
         while cache.size + bytes.len() > limit || cache.entries.len() >= 16384 {
             let Some(old) = cache.order.pop_front() else { break };
-            if let Some((_, block)) = cache.entries.remove(&old) {
+            if let Some((_, _, used)) = cache.entries.get_mut(&old)
+                && std::mem::take(used)
+            {
+                cache.order.push_back(old);
+                continue;
+            }
+            if let Some((_, block, _)) = cache.entries.remove(&old) {
                 cache.size -= block.len();
                 retired.push(block);
             }
         }
         cache.size += bytes.len();
         cache.order.push_back(self.key);
-        cache.entries.insert(self.key, (self.file.path.clone(), data));
+        cache.entries.insert(self.key, (self.file.path.clone(), data, false));
     }
 }
 
@@ -944,9 +950,11 @@ impl Wanted<'_> {
         }
         let limit = warm_limit();
         if limit != 0 && !check() {
-            let cached = warm_blocks().try_lock().ok().and_then(|cache| {
-                let (path, block) = cache.entries.get(&self.key)?;
-                (path == &self.file.path).then(|| block.clone())
+            let cached = warm_blocks().try_lock().ok().and_then(|mut cache| {
+                let (path, block, used) = cache.entries.get_mut(&self.key)?;
+                if path.as_ref() != self.file.path.as_ref() { return None }
+                *used = true;
+                Some(block.clone())
             });
             if let Some(data) = cached {
                 RAM_HITS.fetch_add(1, Relaxed);
