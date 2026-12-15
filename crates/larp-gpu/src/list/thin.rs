@@ -1950,9 +1950,10 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
-const SET_PIPELINE: u64 = after(19);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+
+const SET_PIPELINE: u64 = after(22);
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1961,17 +1962,6 @@ fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
     }
     // SAFETY: the title passes `count` items.
     unsafe { std::slice::from_raw_parts(items.cast(), count * size_of::<T>()) }
-}
-
-/// Where the things are in a stream (null for none).
-fn at<T>(w: &[u64], from: usize, count: usize) -> *const T {
-    if count == 0 || from >= w.len() { std::ptr::null() } else { w[from..].as_ptr().cast() }
-}
-
-/// [`at`] where an empty array is not null.
-fn at_or<T>(w: &[u64], from: usize) -> *const T {
-    // SAFETY: at most one past the end.
-    unsafe { w.as_ptr().add(from.min(w.len())).cast() }
 }
 
 /// A render target or depth view's record: as large as `RtvRecord` (the

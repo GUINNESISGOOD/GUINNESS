@@ -16,6 +16,31 @@ fn commands<'a>(
     })
 }
 
+/// A borrowed argument array is aligned by the word arena and must fit
+/// entirely inside this command. Zero-length arrays preserve the API's
+/// empty-array convention at call sites that require a non-null pointer.
+fn payload<T>(words: &[u64], from: usize, count: usize) -> *const T {
+    debug_assert!(std::mem::align_of::<T>() <= std::mem::align_of::<u64>());
+    let tail = words.get(from..).unwrap_or_else(|| {
+        crate::host::fail(format_args!("replay payload offset exceeds the command"))
+    });
+    let count_words = count.checked_mul(size_of::<T>())
+        .unwrap_or_else(|| crate::host::fail(format_args!("replay payload size overflow")))
+        .div_ceil(size_of::<u64>());
+    if count_words > tail.len() {
+        crate::host::fail(format_args!("replay argument array exceeds its command"));
+    }
+    tail.as_ptr().cast()
+}
+
+fn at<T>(words: &[u64], from: usize, count: usize) -> *const T {
+    if count == 0 || from == words.len() {
+        std::ptr::null()
+    } else {
+        payload(words, from, count)
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
@@ -59,7 +84,7 @@ pub(super) fn translate(list: This, chunk: &mut ReplayChunk, abandoned: &AtomicB
                 closed = true;
             }
             BARRIER => {
-                super::super::barrier(list, n as u32, at_or(w, 1));
+                super::super::barrier(list, n as u32, payload(w, 1, n));
             }
             BARRIER_GROUPS => {
                 let carried = w.get(1) == Some(&1);
@@ -100,7 +125,7 @@ pub(super) fn translate(list: This, chunk: &mut ReplayChunk, abandoned: &AtomicB
             }
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
             VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
+                let views = if w[1] != 0 { payload(w, 2, (w[0] >> 32) as usize) } else { std::ptr::null() };
                 state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
             }
             TARGETS => {
@@ -115,7 +140,7 @@ pub(super) fn translate(list: This, chunk: &mut ReplayChunk, abandoned: &AtomicB
                 state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
             }
             CLEAR_RTV => {
-                super::super::clear_rtv(list, w[1..].as_ptr() as u64, at_or(w, 1 + RECORD), n as u32, at(w, 1 + RECORD + 2, n));
+                super::super::clear_rtv(list, w[1..].as_ptr() as u64, payload(w, 1 + RECORD, 1), n as u32, at(w, 1 + RECORD + 2, n));
             }
             CLEAR_DSV => {
                 super::super::clear_dsv(
@@ -133,11 +158,11 @@ pub(super) fn translate(list: This, chunk: &mut ReplayChunk, abandoned: &AtomicB
                 let boxed = (w[1] >> 32) as usize;
                 super::super::copy_texture_region(
                     list,
-                    at_or(w, 2),
+                    payload(w, 2, 1),
                     w[0] as u32,
                     (w[0] >> 32) as u32,
                     w[1] as u32,
-                    at_or(w, 2 + step),
+                    payload(w, 2 + step, 1),
                     at(w, 2 + 2 * step, boxed),
                 );
             }
@@ -146,4 +171,3 @@ pub(super) fn translate(list: This, chunk: &mut ReplayChunk, abandoned: &AtomicB
     }
     (calls, closed)
 }
-
