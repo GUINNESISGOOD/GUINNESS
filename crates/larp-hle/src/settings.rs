@@ -949,10 +949,29 @@ pub fn pace_line() -> String {
     )
 }
 
-/// Forty texture upgrades a frame unless the menu picked another count.
+/// Limit long motion trails and keep water lighting and waves at high or better.
 ///
 /// # Safety
 /// `block` must be a writable settings block.
+unsafe fn surface_defaults(block: *mut u8, opts: &[Opt]) {
+    let custom_blur = opts.iter().any(|o| o.def.key.starts_with("motion_blur") && o.written().is_some());
+    for o in opts {
+        if o.written().is_some() { continue }
+        let Some(base) = o.title.filter(|v| v.is_finite()) else { continue };
+        let value = match o.def.key {
+            "motion_blur_limit" if !custom_blur && base > 8.0 => 8.0,
+            "water_quality" | "water_lighting_quality" | "water_surface_wave_sim_quality"
+                if (0.0..2.0).contains(&base) => 2.0,
+            _ => continue,
+        };
+        // SAFETY: fields are from the matched settings table and writable block.
+        unsafe { put(block, o.def.target, value) };
+        tracing::debug!(field = o.def.key, original = base, selected = value, "surface defaults");
+    }
+}
+
+/// # Safety
+/// The settings block must be writable and match the supplied option table.
 unsafe fn default_tex_upgrades(block: *mut u8, opts: &[Opt]) {
     for o in opts {
         if o.def.key == "max_tex_upgrades_per_frame" && o.written().is_none() {
@@ -1062,7 +1081,10 @@ pub unsafe fn applying(block: *mut u8) {
     // SAFETY: apply from captured originals, never from a previous multiplier.
     unsafe { apply_draw_scale(block, &s.opts, draw_scale_value(&s.opts)) };
     // SAFETY: the caller's block, writable. 40 upgrades a frame unless the menu set another.
-    unsafe { default_tex_upgrades(block, &s.opts) };
+    unsafe {
+        surface_defaults(block, &s.opts);
+        default_tex_upgrades(block, &s.opts);
+    }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if first {
@@ -1350,7 +1372,10 @@ pub unsafe fn asking(manager: usize) {
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
     // SAFETY: our copy, BLOCK_SIZE bytes.
-    unsafe { default_tex_upgrades(block, &s.opts) };
+    unsafe {
+        surface_defaults(block, &s.opts);
+        default_tex_upgrades(block, &s.opts);
+    }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
