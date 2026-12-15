@@ -570,38 +570,34 @@ pub fn translate_assuming(container: &[u8], assumed: &[(u32, u32)]) -> Result<(H
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    let first = translate_for_host(container);
-    // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program that
-    // does not translate for 64 lanes is translated once more with the forms for 32 lanes,
-    // the ones tested on NVIDIA. Every program that translates stays as it was.
+    let _zone = larp_tracy::zone!("shader: translate");
+    let parsed = Container::parse(container)?;
+    let mut native = translated_program(&parsed)?;
+    postfx::apply(&mut native);
+    let program = crate::spill::build(&native)?;
+
+    // Both host wave variants consume the same guest program. Only lower
+    // again when the native host-wave variant could not be emitted.
+    let emit = || emit_prepared(&parsed, &native, &program);
+    let first = emit();
     if matches!(first, Err(ShaderError::Unsupported { .. })) && host_is_amd() && lower::host_runs_wave64() && !host_uses_wave32() {
-        if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container)) {
+        if let Ok(shader) = lower::with_forced_wave32(emit) {
             return Ok(shader);
         }
     }
     first
 }
 
-/// [`translate`] with the forms of the host's wave size (or those [`lower::with_forced_wave32`]
-/// asks for).
-fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
-    let _zone = larp_tracy::zone!("shader: translate");
-    let c = Container::parse(container)?;
-    let mut native = translated_program(&c)?;
-    // The PostFX effects [`with_postfx_strips`] leaves out, in the console code before anything
-    // reads it: every form and retry below starts from this program (as Darner's
-    // `translate_plain`).
-    postfx::apply(&mut native);
-    let p = crate::spill::build(&native)?;
+fn emit_prepared(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
-        match translate_built(&c, &native, &q) {
+    if let Some(q) = sites::substituted(c, native, p) {
+        match translate_built(c, native, &q) {
             Ok(shader) => return Ok(shader),
-            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
+            Err(e) => sites::note(by_hash::hash(c), &format!("translated with its walks: {e}")),
         }
     }
-    translate_built(&c, &native, &p)
+    translate_built(c, native, p)
 }
 
 /// A pixel variant paired only with a reduced mesh output signature.
