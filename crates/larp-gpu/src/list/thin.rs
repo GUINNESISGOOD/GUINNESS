@@ -176,12 +176,34 @@ fn release_refs(refs: Vec<usize>) {
     }
 }
 
+/// A submitted piece of a recording owns the uploads referenced by its
+/// commands. A front, worker or abandoned chunk can drop it normally.
+#[derive(Default)]
+struct ReplayChunk {
+    words: Vec<u64>,
+    uploads: Vec<Option<Upload>>,
+}
+
+impl ReplayChunk {
+    fn with_buffer(words: Vec<u64>) -> Self {
+        Self { words, uploads: Vec::new() }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.words.len()
+    }
+}
+
 /// What a title list keeps: the recording being written and its words not
 /// handed over yet.
 #[derive(Default)]
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
-    words: Vec<u64>,
+    chunk: ReplayChunk,
     /// COM objects (`Pipeline`, `Resource`, `Heap`, `Signature`, ...) referenced
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
@@ -229,15 +251,8 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
-        // Only this unfinished chunk is still ours. Handed-off chunks move
-        // out of self.words and their uploads belong to the translator.
-        for (op, args) in commands(&self.words) {
-            if op == UPLOAD {
-                // SAFETY: allocate_upload records each owned box exactly once.
-                unsafe { drop(Box::from_raw(args[0] as *mut Upload)) };
-            }
-        }
-        self.words.clear();
+        self.chunk.uploads.clear();
+        self.chunk.words.clear();
         self.last_ref = 0;
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
@@ -248,8 +263,8 @@ impl Front {
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
-        if self.words.capacity() == 0 {
-            self.words = take_word_buf();
+        if self.chunk.words.capacity() == 0 {
+            self.chunk.words = take_word_buf();
         }
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
@@ -265,11 +280,17 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.words.push(op | (args.len() as u64) << 16);
-        self.words.extend_from_slice(args);
-        if self.words.len() >= chunk() {
+        self.chunk.words.push(op | (args.len() as u64) << 16);
+        self.chunk.words.extend_from_slice(args);
+        if self.chunk.words.len() >= chunk() {
             self.hand_over();
         }
+    }
+
+    fn put_upload(&mut self, upload: Upload) {
+        let index = self.chunk.uploads.len();
+        self.chunk.uploads.push(Some(upload));
+        self.put(UPLOAD, &[index as u64]);
     }
 
     /// [`Self::put`] of some words and then the bytes of some things.
@@ -277,35 +298,35 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        let at = self.words.len();
-        self.words.push(0);
-        self.words.extend_from_slice(args);
+        let at = self.chunk.words.len();
+        self.chunk.words.push(0);
+        self.chunk.words.extend_from_slice(args);
         for blob in blobs {
-            let from = self.words.len();
-            self.words.resize(from + blob.len().div_ceil(8), 0);
+            let from = self.chunk.words.len();
+            self.chunk.words.resize(from + blob.len().div_ceil(8), 0);
             // SAFETY: the words just made hold the bytes; plain data.
             unsafe {
-                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
+                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.chunk.words.as_mut_ptr().add(from).cast(), blob.len())
             };
         }
-        let len = (self.words.len() - at - 1) as u64;
-        self.words[at] = op | len << 16;
-        if self.words.len() >= chunk() {
+        let len = (self.chunk.words.len() - at - 1) as u64;
+        self.chunk.words[at] = op | len << 16;
+        if self.chunk.words.len() >= chunk() {
             self.hand_over();
         }
     }
 
     fn hand_over(&mut self) {
         let Some(recording) = &self.recording else { return };
-        if self.words.is_empty() {
+        if self.chunk.words.is_empty() {
             return;
         }
         // Closed fronts will not record again until `begin()`; leave them empty
         // instead of holding a warm 5 KiB chunk buffer idle on every closed list.
         let words = if self.closed {
-            std::mem::take(&mut self.words)
+            std::mem::take(&mut self.chunk)
         } else {
-            std::mem::replace(&mut self.words, take_word_buf())
+            std::mem::replace(&mut self.chunk, ReplayChunk::with_buffer(take_word_buf()))
         };
         let word_count = words.len() as u64;
         let refs = std::mem::take(&mut self.refs);
@@ -439,29 +460,36 @@ fn take_word_buf() -> Vec<u64> {
     first
 }
 
-fn give_back(streams: Vec<Vec<u64>>) {
-    give_back_to(streams, &WORDS);
+fn give_back(mut chunks: Vec<ReplayChunk>) {
+    recycle_words(chunks.iter_mut().map(|chunk| &mut chunk.words), &WORDS);
 }
 
-fn give_back_to(streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
-    if streams.is_empty() {
+#[cfg(test)]
+fn give_back_to(mut streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
+    recycle_words(streams.iter_mut(), pool);
+}
+
+fn recycle_words<'a>(
+    mut streams: impl ExactSizeIterator<Item = &'a mut Vec<u64>>,
+    pool: &Mutex<Pool>,
+) {
+    if streams.len() == 0 {
         return;
     }
-    let mut streams = streams.into_iter();
     let kept_local = TLS_WORDS.try_with(|c| {
         let mut local = c.borrow_mut();
         while local.len() < TLS_WORDS_MAX {
-            let Some(mut s) = streams.next() else { break };
+            let Some(s) = streams.next() else { break };
             if s.capacity() <= 16 * CHUNK {
                 s.clear();
-                local.push(s);
+                local.push(std::mem::take(s));
             }
         }
     });
     if kept_local.is_ok() && streams.len() != 0 {
         let mut words = held(pool);
         // Leave rejected buffers in the iterator to be freed after unlocking.
-        for s in streams.as_mut_slice() {
+        for s in streams {
             words.keep(s);
         }
     }
@@ -890,7 +918,7 @@ struct Inner {
     trace: Option<Arc<RecordingTrace>>,
     /// Keep translated chunks in front of the pending ones. Commands can
     /// name places in their buffers until CLOSE.
-    chunks: Vec<Vec<u64>>,
+    chunks: Vec<ReplayChunk>,
     finished: usize,
     /// COM objects (`This`) pinned via `AddRef` for the duration of this
     /// recording; released after `CLOSE` finishes translating or on `Drop`.
@@ -933,17 +961,17 @@ impl Inner {
 
     /// The one scheduled translator takes a chunk out while the front can
     /// append more. Moving the Vec leaves the command words at the same address.
-    fn next_chunk(&mut self) -> Option<Vec<u64>> {
+    fn next_chunk(&mut self) -> Option<ReplayChunk> {
         self.chunks.get_mut(self.finished).map(std::mem::take)
     }
 
-    fn finish_chunk(&mut self, words: Vec<u64>) {
+    fn finish_chunk(&mut self, words: ReplayChunk) {
         debug_assert!(self.chunks[self.finished].is_empty());
         self.chunks[self.finished] = words;
         self.finished += 1;
     }
 
-    fn take_finished(&mut self) -> Vec<Vec<u64>> {
+    fn take_finished(&mut self) -> Vec<ReplayChunk> {
         let mut chunks = std::mem::take(&mut self.chunks);
         let finished = std::mem::take(&mut self.finished);
         // CLOSE normally ends the stream. Leave any later chunks queued.
@@ -953,7 +981,7 @@ impl Inner {
         chunks
     }
 
-    fn take_all(&mut self) -> Vec<Vec<u64>> {
+    fn take_all(&mut self) -> Vec<ReplayChunk> {
         let mut chunks = std::mem::take(&mut self.chunks);
         let finished = std::mem::take(&mut self.finished);
         if finished < chunks.len() {
@@ -1110,12 +1138,12 @@ impl Recording {
 
         let by_size = largest_first();
         let mut completed = 0usize;
-        let mut prev: Option<(Vec<u64>, bool)> = None;
+        let mut prev: Option<(ReplayChunk, bool)> = None;
         let mut tracing = false;
         let mut timing = None;
         let mut back: This = std::ptr::null();
         loop {
-            let (chunk, wake_done, need_back) = {
+            let (mut chunk, wake_done, need_back) = {
                 let mut inner = held(&self.inner);
                 if let Some((done_chunk, closed)) = prev.take() {
                     if let Some(t) = inner.trace_mut() && let Some(sample) = timing.take() {
@@ -1224,7 +1252,7 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
-            let (calls, closed) = translate(back, &chunk, &self.abandoned);
+            let (calls, closed) = translate(back, &mut chunk, &self.abandoned);
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
             }
@@ -1985,14 +2013,14 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
         return place;
     }
     // (Moving the vector keeps its heap block where it is.)
-    let upload = Box::new(Upload {
+    let upload = Upload {
         block,
         place: place as u64,
         size,
         #[cfg(test)]
         _lifetime: None,
-    });
-    f.put(UPLOAD, &[Box::into_raw(upload) as u64]);
+    };
+    f.put_upload(upload);
     place
 }
 
@@ -2267,7 +2295,8 @@ extern "system" fn copy_texture_region_x(
 fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
     std::iter::from_fn(move || {
         let (&header, rest) = stream.split_first()?;
-        let (args, next) = rest.split_at(((header >> 16) as usize).min(rest.len()));
+        let (args, next) = rest.split_at_checked((header >> 16) as usize)
+            .unwrap_or_else(|| crate::host::fail(format_args!("truncated command recording")));
         stream = next;
         Some((header & 0xffff, args))
     })
@@ -2276,17 +2305,19 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
-fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+fn translate(list: This, chunk: &mut ReplayChunk, abandoned: &AtomicBool) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
-    for (op, w) in commands(stream) {
+    for (op, w) in commands(&chunk.words) {
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
         }
         if op == UPLOAD {
-            // SAFETY: made by `allocate_upload`, named once.
-            let Upload { block, place, size, .. } = *unsafe { Box::from_raw(w[0] as *mut Upload) };
+            let upload = w.first().and_then(|&index| chunk.uploads.get_mut(index as usize))
+                .and_then(Option::take)
+                .unwrap_or_else(|| crate::host::fail(format_args!("invalid upload in replay chunk")));
+            let Upload { block, place, size, .. } = upload;
             // SAFETY: a list of ours, which this thread translates.
             let back = unsafe { &mut *list.cast_mut().cast::<List>() };
             back.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
@@ -2553,7 +2584,7 @@ mod scheduler_tests {
             {
                 let mut inner = held(&rec.inner);
                 inner.scheduled = true;
-                inner.chunks.push(if whole { vec![CLOSE] } else { vec![] });
+                inner.chunks.push(ReplayChunk::with_buffer(if whole { vec![CLOSE] } else { vec![] }));
                 inner.advance(&rec.handed);
             }
             std::thread::scope(|scope| {
@@ -2609,7 +2640,7 @@ mod scheduler_tests {
         let mut queue = VecDeque::from([other.clone()]);
         let mut inner = held(&active.inner);
         inner.scheduled = true;
-        inner.chunks.extend([vec![0], vec![11], vec![22]]);
+        inner.chunks.extend([vec![0], vec![11], vec![22]].map(ReplayChunk::with_buffer));
         let first = inner.next_chunk().unwrap();
         inner.finish_chunk(first);
         assert!(inner.has_pending());
@@ -2633,11 +2664,11 @@ mod scheduler_tests {
         let mut inner = held(&resumed.inner);
         for value in [11, 22] {
             let next = inner.next_chunk().unwrap();
-            assert_eq!(next, [value]);
+            assert_eq!(next.words, [value]);
             inner.finish_chunk(next);
         }
         assert!(!inner.has_pending());
-        assert_eq!(inner.take_finished(), [vec![0], vec![11], vec![22]]);
+        assert_eq!(inner.take_finished().into_iter().map(|chunk| chunk.words).collect::<Vec<_>>(), [vec![0], vec![11], vec![22]]);
     }
 
 
@@ -2796,16 +2827,16 @@ mod chunk_tests {
     #[test]
     fn appending_during_translation_preserves_order_and_word_addresses() {
         let mut inner = Inner::default();
-        inner.chunks.push(vec![0]);
+        inner.chunks.push(ReplayChunk::with_buffer(vec![0]));
         let first = inner.next_chunk().unwrap();
-        let words = first.as_ptr();
+        let words = first.words.as_ptr();
         for i in 1..=128 {
-            inner.chunks.push(vec![i]);
+            inner.chunks.push(ReplayChunk::with_buffer(vec![i]));
         }
         inner.finish_chunk(first);
         for i in 1..=128 {
             let next = inner.next_chunk().unwrap();
-            assert_eq!(next, [i]);
+            assert_eq!(next.words, [i]);
             inner.finish_chunk(next);
         }
         assert!(inner.next_chunk().is_none());
@@ -2813,8 +2844,8 @@ mod chunk_tests {
         let kept = inner.take_finished();
         assert_eq!(kept.as_ptr(), slots);
         assert_eq!(kept.len(), 129);
-        assert_eq!(kept[0].as_ptr(), words);
-        assert_eq!(kept[128], [128]);
+        assert_eq!(kept[0].words.as_ptr(), words);
+        assert_eq!(kept[128].words, [128]);
         assert!(inner.chunks.is_empty());
         assert_eq!(inner.finished, 0);
     }
@@ -2822,25 +2853,25 @@ mod chunk_tests {
     #[test]
     fn close_recycles_only_the_completed_prefix() {
         let mut inner = Inner::default();
-        inner.chunks.extend([vec![1], vec![2], vec![3]]);
+        inner.chunks.extend([vec![1], vec![2], vec![3]].map(ReplayChunk::with_buffer));
         let first = inner.next_chunk().unwrap();
         inner.finish_chunk(first);
-        assert_eq!(inner.take_finished(), [vec![1]]);
+        assert_eq!(inner.take_finished().into_iter().map(|chunk| chunk.words).collect::<Vec<_>>(), [vec![1]]);
         let second = inner.next_chunk().unwrap();
-        assert_eq!(second, [2]);
+        assert_eq!(second.words, [2]);
         inner.finish_chunk(second);
-        inner.chunks.push(vec![4]);
-        assert_eq!(inner.take_all(), [vec![3], vec![4], vec![2]]);
+        inner.chunks.push(ReplayChunk::with_buffer(vec![4]));
+        assert_eq!(inner.take_all().into_iter().map(|chunk| chunk.words).collect::<Vec<_>>(), [vec![3], vec![4], vec![2]]);
     }
 
     #[test]
     fn drop_skips_the_slot_of_a_lost_chunk() {
         let mut inner = Inner::default();
-        inner.chunks.extend([vec![1], vec![2], vec![3]]);
+        inner.chunks.extend([vec![1], vec![2], vec![3]].map(ReplayChunk::with_buffer));
         let first = inner.next_chunk().unwrap();
         inner.finish_chunk(first);
         drop(inner.next_chunk().unwrap());
-        assert_eq!(inner.take_all(), [vec![3], vec![1]]);
+        assert_eq!(inner.take_all().into_iter().map(|chunk| chunk.words).collect::<Vec<_>>(), [vec![3], vec![1]]);
     }
 
     #[test]
@@ -2850,7 +2881,7 @@ mod chunk_tests {
         let recording = front.recording.clone().unwrap();
         // Reserve the job here so no global worker races either drain.
         held(&recording.inner).scheduled = true;
-        let words = front.words.as_ptr();
+        let words = front.chunk.words.as_ptr();
         front.hand_over();
         front.hand_over();
         assert_eq!(recording.handed.load(Acquire), 1);
@@ -2861,8 +2892,8 @@ mod chunk_tests {
             let mut inner = held(&recording.inner);
             assert!(!inner.scheduled && !inner.has_pending());
             assert_eq!(inner.finished, 1);
-            assert_eq!(inner.chunks[0].as_ptr(), words);
-            assert_eq!(inner.chunks[0][0] & 0xffff, RESET);
+            assert_eq!(inner.chunks[0].words.as_ptr(), words);
+            assert_eq!(inner.chunks[0].words[0] & 0xffff, RESET);
             inner.scheduled = true;
         }
         front.close();
@@ -2962,7 +2993,7 @@ mod upload_tests {
         // SAFETY: 100 bytes were handed out.
         unsafe { std::ptr::write_bytes(place, 0xab, 100) };
         assert_eq!(list.thin.unrecorded.len(), 1);
-        assert!(list.thin.words.is_empty(), "nothing is written down on a closed list");
+        assert!(list.thin.chunk.is_empty(), "nothing is written down on a closed list");
     }
 
     #[test]
@@ -2972,13 +3003,12 @@ mod upload_tests {
 
         let owners = Arc::new(());
         let record = |front: &mut Front| {
-            let upload = Box::new(Upload {
+            front.put_upload(Upload {
                 block: vec![0; 64],
                 place: 0,
                 size: 64,
                 _lifetime: Some(owners.clone()),
             });
-            front.put(UPLOAD, &[Box::into_raw(upload) as u64]);
         };
         let mut front = Front::default();
         front.begin(0, std::ptr::null());
