@@ -1,5 +1,10 @@
 # Guinness Launcher
 
+## 0.4.0-beta.4
+
+- Rework submission-batch scheduling and indirect-command validation.
+- Prepare foliage graphics pipelines earlier and allow a bounded worker wait when a foliage pipeline is still compiling.
+
 ## 0.4.0-beta.3
 
 - Rework texture-upgrade pacing, RAM cache budgeting and VRAM retirement.

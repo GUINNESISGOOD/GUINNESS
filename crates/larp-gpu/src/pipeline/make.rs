@@ -300,6 +300,7 @@ fn preload_allowed_for(tier: u8) -> bool {
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
+    foliage: bool,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_NO_DEPTH_OTHER`]).
@@ -352,8 +353,11 @@ impl Pending {
         } else {
             TIER_NO_DEPTH_OTHER
         };
+        let foliage = shaders.iter().any(|shader|
+            crate::cullfirst::foliage_graphics(shader.stage, &shader.container));
         Pending {
             shaders,
+            foliage,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(tier),
@@ -373,6 +377,7 @@ impl Pending {
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
         Pending {
             shaders: base.shaders.clone(),
+            foliage: false,
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(TIER_NONE),
@@ -830,6 +835,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     start(p, REQUESTED);
+    if p.foliage && !startup_active() && !p.shaders.iter().any(|shader| shader.cull) {
+        // A missing transition pipeline can remove the incoming LOD while
+        // the outgoing LOD has already faded. Give worker completion a
+        // separate bounded opportunity without compiling on the draw thread.
+        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        let last = FRAME.load(Ordering::Relaxed);
+        if (last == u64::MAX || frame > last)
+            && FRAME.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            until_made(p, Duration::from_millis(2));
+        }
+        return p.made.get()?.as_ref();
+    }
     // During play, do not build a pipeline on the thread that wants to draw.
     // Workers finish it; this frame skips the draw. One-time (lasting) pipelines
     // and startup still wait, so hair and the sky are not lost.
@@ -1510,7 +1528,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     if !p.computes() && (prior_draws().contains(p.key()) || cut) {
         p.mark_preload_drawn();
     }
-    if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
+    if p.foliage || preload_on_creation(lazy, p.computes(), p.preload_tier()) {
         queue(&p);
     }
     if lazy && !p.computes() {

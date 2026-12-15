@@ -1465,20 +1465,24 @@ fn promote_pending(
     if by_size && pending.len() > 1 {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(r.remaining_work()));
     }
-    let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
+    // Index the batch before taking the scheduler lock. A submission can
+    // contain many lists while other frames are also queued for translation.
+    let mut ranks = crate::host::FastMap::default();
+    for (rank, recording) in pending.iter().enumerate() {
+        ranks.entry(Arc::as_ptr(recording)).or_insert(rank);
+    }
+    let mut promoted = smallvec::SmallVec::<[(usize, Arc<Recording>); 8]>::new();
     let mut ready = held(queue);
-    if ready.queue.is_empty() {
-        return (None, 0);
-    }
-    for rec in pending {
-        if !rec.done()
-            && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
-            && let Some(r) = ready.queue.remove(pos)
-        {
-            promoted.push(r);
+    ready.queue.retain(|recording| {
+        let Some(&rank) = ranks.get(&Arc::as_ptr(recording)) else { return true };
+        if recording.done() {
+            return true;
         }
-    }
-    let mut ordered = promoted.into_iter();
+        promoted.push((rank, recording.clone()));
+        false
+    });
+    promoted.sort_unstable_by_key(|(rank, _)| *rank);
+    let mut ordered = promoted.into_iter().map(|(_, recording)| recording);
     let first = ordered.next();
     let remaining = ordered.len();
     for r in ordered.rev() {
@@ -1573,31 +1577,25 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
+        let batch: crate::host::FastSet<_> = pending.iter().map(Arc::as_ptr).collect();
         let mut check_ready = true;
         loop {
-            pending.retain(|r| !r.done());
+            pending.retain(|recording| !recording.done());
             if pending.is_empty() {
                 break;
             }
             if check_ready {
                 let claimed = {
                     let mut ready = held(&READY);
-                    let mut found = None;
-                    for rec in &pending {
-                        if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                            found = ready.queue.remove(pos);
-                            break;
-                        }
-                    }
-                    found
+                    let index = ready.queue.iter().position(|recording| {
+                        batch.contains(&Arc::as_ptr(recording)) && !recording.done()
+                    });
+                    index.and_then(|index| ready.queue.remove(index))
                 };
-                if let Some(rec) = claimed {
-                    run_inline(rec);
+                if let Some(recording) = claimed {
+                    run_inline(recording);
                     continue;
                 }
-                // All remaining recordings are closed and actively running on
-                // workers (none can be re-queued while `required` or with
-                // `SUBMITTING == 0`); skip re-locking `READY` unless a wait times out.
                 check_ready = false;
             }
             if demand_boost {
@@ -2323,7 +2321,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     super::barrier_groups(list, n as u32, std::ptr::null());
                     continue;
                 }
-                let mut groups: Vec<Group> = Vec::with_capacity(n);
+                let mut groups = smallvec::SmallVec::<[Group; 8]>::with_capacity(n);
                 let mut from = 2 + n;
                 for k in 0..n {
                     let head = w[2 + k];

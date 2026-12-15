@@ -9532,23 +9532,6 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
-        // Skip before the argument clamp can mutate the indirect buffer.
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
-            return false;
-        }
-        if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
-        }
-        const DRAW: u32 = 0;
-        const INDEXED: u32 = 1;
-        const DISPATCH: u32 = 2;
-        const MESH: u32 = 10;
-        // (done: nothing of it exists)
-        if kind != DISPATCH && self.masked_out() {
-            return true;
-        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
@@ -9559,9 +9542,29 @@ impl State {
                 tracing::warn!(kind, stride, max, occurrence, reason, "indirect command skipped");
             }
         };
+        // Skip before the argument clamp can mutate the indirect buffer.
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_drop(self.pipeline as This);
+            why("pipeline is disabled");
+            return false;
+        }
+        if crate::pipeline::is_builder(self.pipeline as This) {
+            why("console builder pipeline has no render translation");
+            return false;
+        }
+        const DRAW: u32 = 0;
+        const INDEXED: u32 = 1;
+        const DISPATCH: u32 = 2;
+        const MESH: u32 = 10;
+        // (done: nothing of it exists)
+        if kind != DISPATCH && self.masked_out() {
+            return true;
+        }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            why("host pipeline unavailable");
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256

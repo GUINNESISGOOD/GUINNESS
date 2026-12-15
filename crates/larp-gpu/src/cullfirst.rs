@@ -56,6 +56,17 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || n == "CS_Visibility"
 }
 
+/// Graphics shaders participating in vegetation LOD transitions.
+pub(crate) fn foliage_graphics(stage: &str, container: &[u8]) -> bool {
+    matches!(stage, "mesh" | "vertex" | "pixel")
+        && program_name(container).is_some_and(|name| {
+            let name = bare(name);
+            name.contains("Foliage") || name.contains("Vegetation")
+                || name.starts_with("MS_Tree") || name.starts_with("VS_Tree")
+                || name.starts_with("PS_Tree")
+        })
+}
+
 /// Whether a `stage` shader with `container` is part of the culling chain
 /// (compute and pixel programs only, as DILIH).
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {

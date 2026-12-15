@@ -2505,28 +2505,18 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    if max == 0 {
+        return;
+    }
+    let decoded = indirect_inputs(args, stride, max, arguments, offset, count, count_offset);
     let mut ran = false;
-    if let ([[kind, ..]], Some(address)) = (args, address)
-        && (count.is_null() || counter.is_some())
-    {
-        const DISPATCH: u32 = 2;
-        const DISPATCH_SINGLE: u32 = 105;
-        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+    if let Ok((kind, address, counter)) = decoded {
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-            if kind != DISPATCH {
+            if kind != 2 {
                 s.queried(list, ran);
             }
         });
-    } else {
-        #[cfg(feature = "diagnostics")]
-        crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
-            address.is_some(),
-            count.is_null() || counter.is_some()
-        ));
     }
     if ran {
         return;
@@ -2550,11 +2540,55 @@ extern "system" fn execute_indirect(
             stride,
             ?args,
             max,
-            address = ?address.map(|a| format!("{a:#x}")),
+            reason = decoded.err().unwrap_or("host draw preparation declined the command"),
             counted = !count.is_null(),
             "indirect execution: dropped (said once per signature)"
         );
     }
+}
+
+/// Decode guest argument and count spans before looking up host mirrors.
+fn indirect_inputs(
+    args: &[[u32; 4]],
+    stride: u32,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) -> Result<(u32, u64, Option<u64>), &'static str> {
+    let [[kind, ..]] = args else { return Err("unsupported indirect signature") };
+    let kind = if *kind == 105 { 2 } else { *kind };
+    let record = match kind {
+        0 => 16,
+        1 => 20,
+        2 | 10 => 12,
+        _ => return Err("unsupported indirect command type"),
+    };
+    if stride < record || stride % 4 != 0 || offset % 4 != 0 {
+        return Err("invalid indirect argument alignment or stride");
+    }
+    let span = u64::from(stride) * u64::from(max);
+    let address = indirect_span(arguments, offset, span)
+        .ok_or("indirect arguments exceed the guest buffer")?;
+    let counter = if count.is_null() {
+        None
+    } else {
+        if count_offset % 4 != 0 {
+            return Err("unaligned indirect count");
+        }
+        Some(indirect_span(count, count_offset, 4)
+            .ok_or("indirect count exceeds the guest buffer")?)
+    };
+    Ok((kind, address, counter))
+}
+
+fn indirect_span(buffer: This, offset: u64, span: u64) -> Option<u64> {
+    let (ptr, size) = crate::resource::buffer_bytes(buffer)?;
+    if ptr.is_null() || offset.checked_add(span)? > size {
+        return None;
+    }
+    (ptr as u64).checked_add(offset)
 }
 
 /// Indirect executions dropped since the last call.
