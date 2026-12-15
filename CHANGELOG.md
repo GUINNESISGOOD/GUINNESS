@@ -1,5 +1,9 @@
 # Guinness Launcher
 
+## 0.3.1
+
+Consolidated release with all hotfixes through 0.3.3, plus follow-up fixes for geometry and pavement. See RELEASE_NOTES.md for the full history.
+
 ## 0.3.3
 
 - Correct 12-byte geometry views near the beginning of loose buffers in RAM and GPU memory. Treat incomplete occlusion draws conservatively and give pending world geometry a short worker wait once per frame. Tree detail and draw distance remain unchanged.
@@ -80,7 +84,7 @@ Selected translation, streaming and memory changes are adapted from [VODKA v0.7.
 ## 0.1.0
 
 - Fixed flickering black squares on sunlit railings, docks and foliage by preserving the shadow flags for each tile.
-- Updated the engine to the VODKA v0.7.0 foundation while retaining Whiskey’s launcher and signed updates.
+- Updated the engine to the VODKA v0.7.0 foundation while retaining Whiskeyâ€™s launcher and signed updates.
 - Kept translated shaders available on disk write failures, corrected masked pipeline fallback and expanded pipeline preloading.
 - Added a link to [Spotify Radio v2.0.1](https://github.com/alexguale0508/LARP-SpotifyRadio/releases/tag/v2.0.1) in PC Setup. This optional add-on is distributed separately.
 
