@@ -2,28 +2,14 @@
 
 Guinness Launcher is a community build based on [Whiskey](https://github.com/nerofrizzy/Whiskey) and [VODKA](https://github.com/skuza-oss/vodka), licensed under GPL-3.0-or-later. It runs Xbox Series game files on Windows PCs with NVIDIA RTX graphics.
 
-## v0.3.3
-
-- Correct 12-byte geometry views near the beginning of loose buffers in RAM and GPU memory. Treat incomplete occlusion draws conservatively and give pending world geometry a short worker wait once per frame. Tree detail and draw distance remain unchanged.
-- Use DXGI queue readiness for base frames on supported swap chains with a bounded wait and a standard swap chain fallback. Leave frame generation pacing to the generator.
-- Remove experimental RAM compression. Balance archive and texture caches against available physical and commit memory. Favor recently reused blocks when reading from disk and retire unused GPU textures in small batches.
-- Raise standard 256x128 and 512x256 water reflection pairs to 1024x512 unless overridden. Skip redundant Ray Reconstruction mask generation when the game provides a mask.
-- Log private RAM, available RAM and commit headroom alongside VRAM samples.
-
-## v0.3.2
-
-- Give glossy highlights more current-frame weight when Ray Reconstruction uses its fallback mask. A mask supplied by the game still takes priority.
-- Cap the default motion blur length at 8 and raise water quality, lighting and wave simulation to at least High. Explicit settings take priority. Draw distance is unchanged.
-- Experiment with lossless compression for decoded BCPack data in RAM. A single background worker tries level 1 zlib on blocks from 64 KiB to 1 MiB. Only blocks saving at least 25% are stored compressed.
-- Check the zlib stream and decoded length before reuse. Fall back to the disk cache on decode failure. The original game files and GPU texture formats are unchanged.
-- Adjust cache limits using available physical memory and commit headroom. Report compression savings and decoded hits in the log. Show game and available system RAM separately in the overlay.
-
 ## v0.3.1
 
-- Request Ultra tree quality by default while respecting explicit settings. World distance remains at 1.2x by default.
-- Use the translated cloud density shader to investigate visible blocks. Preserve the original mip choice for point transitions and restricted or prefiltered samplers in automatic soft mode.
-- Cache decoded BCPack blocks on first use when at least 8 GiB of physical memory is available. The cache can grow to 2 GiB with at least 20 GiB available and shrinks under pressure.
-- Reduce repeated calculations in descriptor lookups, texture streaming and sampler setup.
+- Correct 12-byte geometry views near the start of loose buffers, now including the shared GPU heap. Treat incomplete occlusion draws conservatively and give pending world geometry a short worker wait once per frame. Request the highest tree tier unless set manually.
+- Lower the default parallax occlusion quality to reduce dark pavement seams. Use the translated cloud density pass, preserve mip selection for point and prefiltered views, sharpen glossy highlights under the Ray Reconstruction fallback mask, cap default motion blur at 8 and raise water quality and reflection defaults. Explicit settings take priority.
+- Use DXGI queue readiness for base frames with a bounded wait. Skip redundant Ray Reconstruction mask work and reduce repeated work in descriptor lookups, texture streaming and sampler setup.
+- Cache decoded BCPack blocks in spare RAM (up to 2 GiB), balanced against available RAM and commit headroom. Favor recently reused blocks and retire unused GPU textures in small batches. The experimental RAM compression from the 0.3.2 hotfix was removed again.
+- Show and log game private memory, available RAM and commit headroom alongside VRAM.
+- Known issue: not all geometry loads in yet, and some objects can still disappear.
 
 ## v0.3.0
 
