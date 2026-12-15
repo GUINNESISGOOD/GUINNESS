@@ -792,16 +792,32 @@ fn warm_limit() -> usize {
         let limit = if unsafe { GlobalMemoryStatusEx(&mut mem) } == 0 { 0 }
             else { match mem.ullAvailPhys >> 30 {
                 0..=3 => 0,
-                4..=7 => 64 << 20,
-                _ => 256 << 20,
+                4..=7 => 128 << 20,
+                8..=11 => 512 << 20,
+                12..=19 => 1024 << 20,
+                _ => 2048 << 20,
             }};
-        LIMIT.store(limit, Relaxed);
+        let previous = LIMIT.swap(limit, Relaxed);
+        if previous != limit {
+            tracing::info!(limit_mib = limit >> 20, "BCPack RAM budget");
+        }
+        let mut retired = Vec::new();
         if let Ok(mut cache) = warm_blocks().try_lock() {
-            if cache.size > limit as usize {
-                let retired = std::mem::take(&mut *cache);
-                drop(cache);
-                drop(retired);
+            while cache.size > limit as usize {
+                let Some(key) = cache.order.pop_front() else { break };
+                if let Some((_, block)) = cache.entries.remove(&key) {
+                    cache.size -= block.len();
+                    retired.push(block);
+                }
             }
+        }
+        // Free large allocations outside the worker lock.
+        drop(retired);
+        let hits = RAM_HITS.swap(0, Relaxed);
+        if hits > 0 {
+            let bytes = RAM_BYTES.swap(0, Relaxed);
+            let resident = warm_blocks().try_lock().ok().map(|cache| cache.size);
+            tracing::info!(hits, bytes, resident = ?resident, "BCPack requests served from RAM");
         }
     }
     LIMIT.load(Relaxed) as usize
@@ -814,9 +830,9 @@ fn warm_blocks() -> &'static std::sync::Mutex<WarmBlocks> {
 
 impl Wanted<'_> {
     fn remember(&self, bytes: &[u8], limit: usize) {
-        if !(16384..=4 << 20).contains(&bytes.len()) || bytes.len() > limit { return }
-        // Avoid copying one-pass scenery into the warm set.
-        {
+        if !(4096..=8 << 20).contains(&bytes.len()) || bytes.len() > limit { return }
+        // With spare RAM retain disk reads immediately, including first visits.
+        if limit < 512 << 20 {
             let Ok(mut cache) = warm_blocks().try_lock() else { return };
             if cache.entries.contains_key(&self.key) { return }
             if cache.recent.insert(self.key) {
@@ -828,12 +844,14 @@ impl Wanted<'_> {
             }
         }
         let data = std::sync::Arc::<[u8]>::from(bytes);
+        let mut retired = Vec::new();
         let Ok(mut cache) = warm_blocks().try_lock() else { return };
         if cache.entries.contains_key(&self.key) { return }
-        while cache.size + bytes.len() > limit || cache.entries.len() >= 1024 {
+        while cache.size + bytes.len() > limit || cache.entries.len() >= 16384 {
             let Some(old) = cache.order.pop_front() else { break };
             if let Some((_, block)) = cache.entries.remove(&old) {
                 cache.size -= block.len();
+                retired.push(block);
             }
         }
         cache.size += bytes.len();
@@ -987,7 +1005,7 @@ impl Wanted<'_> {
     /// Hands a request's decoded bytes (its decode and destination done) to
     /// the writer.
     pub(crate) fn put(self, bytes: Kept) {
-        // A newly decoded block is the first touch, before a later disk hit.
+        // Admit newly decoded blocks under the same budget as disk hits.
         if !check() { self.remember(&bytes.data, warm_limit()); }
         let store = bytes.store;
         let entry = Entry {
@@ -1043,12 +1061,6 @@ pub(crate) fn report() {
         _ => "failed",
     });
     let mb = |b: u64| b as f64 / 1e6;
-    let hits = take(&RAM_HITS);
-    let bytes = take(&RAM_BYTES);
-    if hits != 0 || bytes != 0 {
-        let resident = warm_blocks().try_lock().ok().map(|cache| cache.size);
-        tracing::info!(hits, bytes, resident = ?resident, "BCPack requests served from RAM");
-    }
     tracing::debug!(
         "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
