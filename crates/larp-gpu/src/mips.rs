@@ -1917,15 +1917,15 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
-    let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
-    if !kept.is_empty() {
+    let mut kept = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).peekable();
+    if kept.peek().is_some() {
         match &r.shown {
             Some((_, old_shape, old)) => {
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
                 let mut bytes = 0;
-                for &level in &kept {
+                for level in kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
@@ -1952,6 +1952,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             None => {
                 whole = false;
                 premise(PLACE, || {
+                    let kept: Vec<_> = kept.collect();
                     format!("handle {handle:#x} keeps levels {kept:?} it never held (its first change brought none): not uploaded")
                 });
             }
@@ -2459,7 +2460,7 @@ fn check_compaction() {
 
 fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool> {
     match figures {
-        Some((used, target)) if always || used > target.saturating_sub(256 << 20) => Some(used > target),
+        Some((used, target)) if target != 0 && (always || used > target.saturating_sub(256 << 20)) => Some(used > target),
         _ if always => Some(false),
         _ => None,
     }

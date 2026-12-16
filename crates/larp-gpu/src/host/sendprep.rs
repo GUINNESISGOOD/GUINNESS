@@ -383,22 +383,41 @@ fn plan(lists: &[This]) -> Plan {
     plan_with(lists, min_weight())
 }
 
+#[derive(Default)]
+struct PlanScratch {
+    seen: super::FastSet<This>,
+    written: Vec<(usize, usize)>,
+    by_copy: Vec<(usize, usize, usize)>,
+}
+
 fn plan_with(lists: &[This], threshold: u64) -> Plan {
+    thread_local! {
+        static SCRATCH: RefCell<PlanScratch> = RefCell::new(PlanScratch::default());
+    }
+    SCRATCH.with_borrow_mut(|scratch| plan_in(lists, threshold, scratch))
+}
+
+fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
+    use super::Reuse;
+    let PlanScratch { seen, written, by_copy } = scratch;
+    seen.reuse();
+    written.reuse();
+    by_copy.reuse();
     let n = lists.len();
-    let mut seen = super::FastSet::<This>::default();
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
     let mut counts = Vec::with_capacity(n);
-    let (written, by_copy) = {
+    {
         let line = super::line();
-        (line.written.clone(), line.by_copy.clone())
-    };
+        written.extend_from_slice(&line.written);
+        by_copy.extend_from_slice(&line.by_copy);
+    }
     let sums: Vec<Summary> = lists.iter().map(|&list| {
         let mut count = 0;
         let hosts = crate::list::host_lists_of(list).inspect(|_| count += 1);
-        let mut summary = summary(hosts, Some((&written, &by_copy)));
+        let mut summary = summary(hosts, Some((written.as_slice(), by_copy.as_slice())));
         counts.push(count);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
