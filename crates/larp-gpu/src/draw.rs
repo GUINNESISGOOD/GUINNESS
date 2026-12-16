@@ -696,12 +696,12 @@ pub(crate) struct State {
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
     fed_held: (u64, usize),
-    /// `HostList::id` for which `kept_ptrs`, `noted_pipelines`, and `kept_unk` apply (`larpcity/larp#4234`).
+    /// `HostList::id` for which `kept_roots`, `kept_pipelines`, and `kept_unk` apply (`larpcity/larp#4234`).
     kept_list: u64,
-    /// Raw COM pointers already kept on `kept_list`.
-    kept_ptrs: crate::host::FastSet<usize>,
-    /// PSO raw pointers whose name has already been recorded on `kept_list`.
-    noted_pipelines: crate::host::FastSet<usize>,
+    /// Root signatures already kept on `kept_list`.
+    kept_roots: crate::host::FastSet<usize>,
+    /// PSOs held and named on `kept_list`.
+    kept_pipelines: crate::host::FastSet<usize>,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
     kept_unk: Vec<KeptUnk>,
     /// `(HostList::id, refresh_epoch, stage::seq, deferred_write_epoch)` for which `cbv_gpu_cache` holds
@@ -3287,8 +3287,8 @@ impl State {
             rect_indirect_cache,
             fed_held,
             kept_list,
-            kept_ptrs,
-            noted_pipelines,
+            kept_roots,
+            kept_pipelines,
             kept_unk,
             cbv_cache_key,
             cbv_gpu_cache,
@@ -3385,8 +3385,8 @@ impl State {
         *rect_indirect_cache = None;
         *fed_held = (0, 0);
         *kept_list = 0;
-        kept_ptrs.clear();
-        noted_pipelines.clear();
+        kept_roots.clear();
+        kept_pipelines.clear();
         kept_unk.reuse();
         *cbv_cache_key = Default::default();
         cbv_gpu_cache.clear();
@@ -3414,15 +3414,12 @@ impl State {
     }
 
     #[inline]
-    fn keep_unk(&mut self, list: &HostList, id: usize, unk: Option<&windows::core::IUnknown>) {
-        if self.kept_ptrs.insert(id)
-            && let Some(unk) = unk
-        {
-            if self.kept_list == list.id() {
-                self.kept_unk.push(KeptUnk(id, unk.clone()));
-            } else {
-                list.keep(unk);
-            }
+    fn begin_holds(&mut self, list_id: u64) {
+        if self.kept_list != list_id {
+            self.kept_list = list_id;
+            self.kept_roots.clear();
+            self.kept_pipelines.clear();
+            self.kept_unk.clear();
         }
     }
 
@@ -3443,20 +3440,7 @@ impl State {
     /// the address's offset and GPU address in the host list's upload
     /// memory. The list fills the bytes at submission, once per block.
     fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
-        if block.copy.is_none() {
-            let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
-            list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
-            block.copy = Some((buffer.to_owned(), offset, gpu));
-        }
-        let (_, offset, gpu) = block.copy.as_ref()?;
-        let into = address - block.start;
-        #[cfg(feature = "diagnostics")]
-        {
-            UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
-            UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
-        }
-        Some((offset + into, gpu + into))
+        self.upload_view_left(list, address).map(|(offset, gpu, _)| (offset, gpu))
     }
 
     /// Same as [`Self::upload_view`], also returning how many bytes remain in
@@ -4432,14 +4416,11 @@ impl State {
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute);
             let list_id = list.id();
-            if self.kept_list != list_id {
-                self.kept_list = list_id;
-                self.kept_ptrs.clear();
-                self.noted_pipelines.clear();
-                self.kept_unk.clear();
-            }
+            self.begin_holds(list_id);
             // Root signatures shared by consecutive PSOs are already held.
-            self.keep_unk(list, root, p.root_unk.as_ref());
+            if self.kept_roots.insert(root) && let Some(unk) = p.root_unk.as_ref() {
+                self.kept_unk.push(KeptUnk(root, unk.clone()));
+            }
         }
         // `LARP_SHADER_SPECIALIZE`: a compute program's variant for the values
         // its root constants hold now (`crate::pipeline::spec`), which are
@@ -4460,12 +4441,7 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != pso.as_raw() as usize {
             let list_id = list.id();
-            if self.kept_list != list_id {
-                self.kept_list = list_id;
-                self.kept_ptrs.clear();
-                self.noted_pipelines.clear();
-                self.kept_unk.clear();
-            }
+            self.begin_holds(list_id);
             // SAFETY: an open list and a live pipeline.
             let set_pipeline = || unsafe { l.SetPipelineState(pso) };
             if let Some(trace) = &p.bind_trace {
@@ -4487,11 +4463,14 @@ impl State {
                 set_pipeline();
             }
             self.host_pipeline = pso.as_raw() as usize;
-            if self.noted_pipelines.insert(self.host_pipeline) {
+            // The first bind both records the name and retains the PSO.
+            // Rebinding it needs neither a second hash lookup nor a COM clone.
+            if self.kept_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
+                if let Some(unk) = pso_unk {
+                    self.kept_unk.push(KeptUnk(self.host_pipeline, unk.clone()));
+                }
             }
-            // The title may release the pipeline before it submits the list.
-            self.keep_unk(list, self.host_pipeline, pso_unk);
         }
         // Hoist per-draw invariant view-heap and live-serial setup once across
         // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
@@ -7117,7 +7096,6 @@ impl State {
             && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
             && len > 0
             && address.is_multiple_of(4)
-            && self.in_upload_block(address)
             && let Some((offset, gpu, block_left)) = self.upload_view_left(list, address)
         {
             let view_len = u64::from(len);
@@ -7696,7 +7674,6 @@ impl State {
                 && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
                 && len >= 4
                 && address.is_multiple_of(4)
-                && self.in_upload_block(address)
                 && let Some((buf, offset, block_left)) = self.upload_view_resource(list, address)
             {
                 let bias = (offset & 15) as u32;

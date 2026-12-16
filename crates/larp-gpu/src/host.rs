@@ -9029,6 +9029,10 @@ impl Host {
         let mut unpublished = Vec::new();
         let mut buffers = Vec::new();
         let mut gpu_holds = Vec::new();
+        // Deduplicate before taking COM and arena references. The ops keep
+        // every source alive through recording, including duplicate slices.
+        let mut upload_ids = FastSet::default();
+        let mut scratch_ids = FastSet::default();
         // Pre-resolve every op's texture index once in O(1) so wave-batched
         // barriers can run without re-hashing or re-allocating.
         #[derive(Clone, Copy)]
@@ -9041,7 +9045,9 @@ impl Host {
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
                 Op::Upload { into, buffer, .. } => {
-                    buffers.push(buffer.clone());
+                    if upload_ids.insert(buffer.as_raw() as usize) {
+                        buffers.push(buffer.clone());
+                    }
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
                         resolved.push(ResolvedOp::Upload { op_idx, into: i });
                     } else {
@@ -9049,8 +9055,12 @@ impl Host {
                     }
                 }
                 Op::GpuUpload { into, prepared, .. } => {
-                    buffers.push(prepared.raw.clone());
-                    gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                    if upload_ids.insert(prepared.raw.as_raw() as usize) {
+                        buffers.push(prepared.raw.clone());
+                    }
+                    if scratch_ids.insert(prepared.output.as_raw() as usize) {
+                        gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                    }
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
                         resolved.push(ResolvedOp::GpuUpload { op_idx, into: i });
                     } else {
@@ -9089,11 +9099,10 @@ impl Host {
                 let mut barriers = Vec::with_capacity(seen.len());
                 let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
                 let mut wave_touched: Vec<usize> = Vec::with_capacity(seen.len());
-                let mut wave_ops: Vec<ResolvedOp> = Vec::with_capacity(estimate);
                 let flush_wave = |seen: &mut [Seen],
                                   wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
                                   wave_touched: &mut Vec<usize>,
-                                  wave_ops: &mut Vec<ResolvedOp>,
+                                  wave_ops: &[ResolvedOp],
                                   barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
                     if wave_ops.is_empty() {
                         return;
@@ -9167,52 +9176,31 @@ impl Host {
                             }
                         }
                     });
-                    wave_ops.clear();
                 };
-                for rop in resolved {
-                    match rop {
-                        ResolvedOp::Upload { op_idx, into } => {
-                            if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
-                            }
-                            if wave_state[into].is_none() {
-                                wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
-                                wave_touched.push(into);
-                            }
-                            wave_ops.push(ResolvedOp::Upload { op_idx, into });
-                        }
-                        ResolvedOp::GpuUpload { op_idx, into } => {
-                            if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
-                            }
-                            if wave_state[into].is_none() {
-                                wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
-                                wave_touched.push(into);
-                            }
-                            wave_ops.push(ResolvedOp::GpuUpload { op_idx, into });
-                        }
-                        ResolvedOp::Copy { op_idx, from, into } => {
-                            let conflict = from == into
-                                || wave_state[from].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_SOURCE)
-                                || wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST);
-                            if conflict {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
-                            }
-                            if from != into {
-                                if wave_state[from].is_none() {
-                                    wave_state[from] = Some(D3D12_RESOURCE_STATE_COPY_SOURCE);
-                                    wave_touched.push(from);
-                                }
-                                if wave_state[into].is_none() {
-                                    wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
-                                    wave_touched.push(into);
-                                }
-                            }
-                            wave_ops.push(ResolvedOp::Copy { op_idx, from, into });
-                        }
+                // Waves are contiguous slices of the original stream. Split
+                // immediately before a source/destination role reversal.
+                let mut start = 0;
+                for (at, &op) in resolved.iter().enumerate() {
+                    let (from, into) = match op {
+                        ResolvedOp::Upload { into, .. } | ResolvedOp::GpuUpload { into, .. } => (None, into),
+                        ResolvedOp::Copy { from, into, .. } => (Some(from), into),
+                    };
+                    if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST)
+                        || from.is_some_and(|i| wave_state[i].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_SOURCE))
+                    {
+                        flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &resolved[start..at], &mut barriers);
+                        start = at;
+                    }
+                    if let Some(i) = from && wave_state[i].is_none() {
+                        wave_state[i] = Some(D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        wave_touched.push(i);
+                    }
+                    if wave_state[into].is_none() {
+                        wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
+                        wave_touched.push(into);
                     }
                 }
-                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &resolved[start..], &mut barriers);
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut barriers);
@@ -9260,18 +9248,10 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
-        retire_unique_upload_buffers(buffers);
-        // The GPU detiles' scratch outputs, each arena once: the hold beside
-        // each buffer keeps its arena alive until this
-        // submission has finished, as the upload buffers above.
-        let (gpu_holds, _gpu_bytes) = dedup_buffers_by_key(
-            gpu_holds,
-            |(buffer, _)| buffer.as_raw() as usize,
-            |(buffer, _)| {
-                // SAFETY: live D3D12 buffer resource.
-                usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
-            },
-        );
+        for buffer in buffers {
+            retire(buffer);
+        }
+        // Keep the scratch reservation as well as its resource until completion.
         for hold in gpu_holds {
             retire(hold);
         }
@@ -13590,7 +13570,7 @@ impl HostList {
     }
 
     /// Notes a pipeline the list binds (zero-alloc `Arc<str>` push; callers
-    /// deduplicate per list via `State::noted_pipelines`).
+    /// deduplicate per list via `State::kept_pipelines`).
     pub(crate) fn used_pipeline(&self, name: &std::sync::Arc<str>) {
         self.mark_dirty(DIRTY_PIPELINES);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::clone(name));

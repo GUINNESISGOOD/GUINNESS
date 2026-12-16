@@ -483,6 +483,9 @@ unsafe fn record_wave_with<'a, O>(
     detile: impl Fn(&'a O) -> Option<&'a Prepared>,
     mut copy: impl FnMut(&O),
 ) {
+    // Transitions and CopyTextureRegion preserve compute bindings. Keep the
+    // cache local to this wave so other passes never inherit stale state.
+    let mut bound = false;
     schedule_wave(
         ops,
         batch,
@@ -499,7 +502,15 @@ unsafe fn record_wave_with<'a, O>(
             }
             Command::Dispatch(d) => {
                 // SAFETY: prepare initialized the pass and reserved this UAV range.
-                unsafe { dispatch(pass.expect("prepared detile pass"), list, d) };
+                unsafe {
+                    if !bound {
+                        let pass = pass.expect("prepared detile pass");
+                        list.SetComputeRootSignature(&pass.root);
+                        list.SetPipelineState(&pass.pipeline);
+                        bound = true;
+                    }
+                    dispatch(list, d);
+                }
             }
             Command::Copy(op) => copy(op),
         },
@@ -507,12 +518,10 @@ unsafe fn record_wave_with<'a, O>(
 }
 
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
-unsafe fn dispatch(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
     // SAFETY: the list is open, the resources live through the submission, and
     // prepare established row, source, and output bounds.
     unsafe {
-        list.SetComputeRootSignature(&pass.root);
-        list.SetPipelineState(&pass.pipeline);
         list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
         list.SetComputeRootShaderResourceView(
             1,
