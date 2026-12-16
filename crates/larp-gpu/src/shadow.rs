@@ -881,10 +881,9 @@ fn pooled(n: usize) -> Vec<u8> {
         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
+    let reused = fit.map(|i| pool.swap_remove(i));
+    drop(pool);
+    let mut v = reused.unwrap_or_else(|| Vec::with_capacity(n));
     v.clear();
     v
 }
@@ -892,12 +891,34 @@ fn pooled(n: usize) -> Vec<u8> {
 /// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
 const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
 
+fn snapshot_limit() -> usize {
+    if crate::host::tight_ram() { SNAPSHOT_POOL_KEPT / 4 } else { SNAPSHOT_POOL_KEPT }
+}
+
+/// Only idle CPU buffers can leave here. Keep the smaller allocations warm.
+pub(crate) fn trim_snapshots() {
+    let mut retired = Vec::new();
+    if let Ok(mut pool) = POOL.try_lock() {
+        let mut bytes: usize = pool.iter().map(Vec::capacity).sum();
+        let limit = snapshot_limit();
+        while bytes > limit {
+            let Some((index, size)) = pool.iter().enumerate()
+                .map(|(i, v)| (i, v.capacity())).max_by_key(|&(_, size)| size)
+            else { break };
+            bytes -= size;
+            retired.push(pool.swap_remove(index));
+        }
+    }
+    drop(retired);
+}
+
 /// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
 /// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
 /// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
 /// [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
-    if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
+    let limit = snapshot_limit();
+    if v.capacity() == 0 || v.capacity() > limit {
         return;
     }
     let dropped = {
@@ -913,7 +934,7 @@ fn give_back(v: Vec<u8>) {
         let mut i = 0;
         while i < pool.len() {
             let next = total.saturating_add(pool[i].capacity());
-            if next <= SNAPSHOT_POOL_KEPT {
+            if next <= limit {
                 total = next;
                 i += 1;
             } else {

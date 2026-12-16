@@ -96,19 +96,26 @@ unsafe impl<B: Send> Send for Staging<B> {}
 
 impl<B> Staging<B> {
     /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
-    /// Keeps the current arena ready for the next cut. The caller drops the
-    /// returned buffers outside its lock.
+    /// Keep a warm current arena unless RAM is tight and the queue has
+    /// been idle for the full timeout. Drop returned buffers outside the lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
-        let keep = if crate::cardmem::under_pressure() { 0 } else { MAX_IDLE_ARENAS };
+        let tight = crate::host::tight_ram();
+        let keep = if crate::cardmem::under_pressure() { 0 } else if tight { 1 } else { MAX_IDLE_ARENAS };
         let mut idle = 0usize;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) == self.current {
-                continue;
-            }
             let Some(arena) = slot.as_mut() else {
                 continue;
             };
+            if Some(i) == self.current {
+                // A new cut resets idle_since. Never invalidate indices held
+                // by a queued piece, even if its producer has gone quiet.
+                if tight && arena.usage.expired(finished, now) {
+                    self.current = None;
+                    released.push(slot.take().unwrap().buffer);
+                }
+                continue;
+            }
             if arena.usage.reusable(finished) {
                 if arena.usage.expired(finished, now) || idle >= keep {
                     released.push(slot.take().unwrap().buffer);

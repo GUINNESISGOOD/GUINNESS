@@ -798,31 +798,48 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Sample both limits in one call. Commit headroom includes the page file.
+pub(crate) fn memory_headroom() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some((m.ullAvailPhys, m.ullAvailPageFile))
 }
 
-/// The commit headroom on the host in bytes: the memory the system could
-/// still hand out before the commit limit — RAM plus the pagefile — is
-/// reached (`GlobalMemoryStatusEx`'s `ullAvailPageFile`). The other half
-/// of [`available_physical_ram`] for a caller that must not push a host
-/// into the pagefile: free physical RAM alone says nothing about the
-/// commit charge already standing against it.
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    memory_headroom().map(|m| m.0)
+}
+
 pub(crate) fn available_commit_headroom() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPageFile)
+    memory_headroom().map(|m| m.1)
+}
+
+// Share a short-lived sample across streaming workers. Only optional caches
+// use this estimate. A failed query disables speculative staging.
+static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+static TIGHT_RAM: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn tight_ram() -> bool {
+    TIGHT_RAM.load(Ordering::Relaxed)
+}
+
+pub(crate) fn staging_headroom() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = now_ms();
+    let next = NEXT.load(Ordering::Relaxed);
+    if now >= next && NEXT.compare_exchange(next, now + 200, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let free = memory_headroom().map_or(0, |(ram, commit)| ram.min(commit));
+        HEADROOM.store(free, Ordering::Relaxed);
+        let threshold = if tight_ram() { 2304 } else { 1536 };
+        TIGHT_RAM.store(free < (threshold << 20), Ordering::Relaxed);
+    }
+    match HEADROOM.load(Ordering::Relaxed) {
+        u64::MAX => 0,
+        free => free,
+    }
 }
 
 /// Optional card mirrors only. Adapted from dazacode's VODKA #919
@@ -958,6 +975,11 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
+    staging_headroom();
+    if tight_ram() {
+        crate::mips::trim_read_pool();
+        crate::shadow::trim_snapshots();
+    }
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
     crate::detile_gpu::trim_idle();

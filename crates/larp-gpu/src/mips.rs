@@ -497,7 +497,8 @@ impl Pool {
     /// Keeps the block at `at` of `class` for a later buffer; false (the
     /// caller frees it) when the pool holds [`POOL_BYTES`] already.
     fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
-        if self.bytes + cap > POOL_BYTES {
+        let limit = if crate::host::tight_ram() { POOL_BYTES / 4 } else { POOL_BYTES };
+        if self.bytes + cap > limit {
             return false;
         }
         let Some(free) = self.free.get_mut(class) else { return false };
@@ -512,6 +513,22 @@ static POOL: Mutex<Pool> = Mutex::new(Pool::new());
 /// (diagnostics).
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
 static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Retire the largest idle blocks first. Return them through Memory's
+/// normal deallocator after releasing the pool lock.
+pub(crate) fn trim_read_pool() {
+    let mut retired = Vec::new();
+    if let Ok(mut pool) = POOL.try_lock() {
+        for class in (0..POOL_CLASSES).rev() {
+            let cap = 1usize << (class + POOL_MIN_SHIFT as usize);
+            while pool.bytes > POOL_BYTES / 4 && retired.len() < 32 {
+                let Some(at) = pool.take(class, cap) else { break };
+                retired.push(Memory { at: at as *mut u8, len: cap, cap, pooled: false });
+            }
+        }
+    }
+    drop(retired);
+}
 
 /// Whether read buffers come from the pool ([`Memory`]).
 fn read_pool() -> bool {
@@ -2062,6 +2079,7 @@ struct Store {
     /// Remaining optional retirement work for this frame.
     trim_left: u64,
     trim_items: u32,
+    grace_frames: u64,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
 }
@@ -2134,12 +2152,28 @@ impl Store {
             self.by_name.remove(&name);
             return;
         };
+        let frame = crate::frame::current();
+        if self.looked == Some(frame)
+            && (bytes > self.limit || ((self.trim_items == 0 || self.trim_left == 0)
+                && self.kept_bytes.saturating_add(bytes) > self.limit))
+        {
+            // Not admitted, so these bytes were never charged to kept_bytes.
+            self.by_name.remove(&name);
+            return;
+        }
         self.tick += 1;
-        (s.since, s.bytes, s.kept_frame) = (self.tick, bytes, crate::frame::current());
+        let since = self.tick;
+        (s.since, s.bytes, s.kept_frame) = (since, bytes, frame);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
         self.trim();
+        // An LRU sweep can run out of work credits during a streaming burst.
+        // Decline this admission instead of accumulating debt every release.
+        // The last user has left and in-flight lists hold their own references.
+        if self.kept_bytes > self.limit && self.kept.remove(&since).is_some() {
+            self.drop_named(frame, name);
+        }
     }
 
     /// Drops kept textures, least recently kept first, until the host
@@ -2165,6 +2199,7 @@ impl Store {
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
+            self.grace_frames = 0;
             self.trim_to_limit(frame);
             return;
         };
@@ -2186,11 +2221,32 @@ impl Store {
         } else {
             kept_limit(f.target(), cap)
         };
+        if !legacy && cap.is_none() {
+            // Reserve room for incoming levels before reaching the target.
+            // Retain a small turn-around cache until even the DXGI reserve is gone.
+            let slack = f.target().saturating_sub(f.used);
+            let warm = (f.budget.saturating_sub(f.used) / 16).min(64 << 20);
+            self.limit = self.limit.max(warm).min(warm + slack / 2);
+            if crate::host::tight_ram() {
+                self.limit = self.limit.min(kept_limit(f.target(), None) / 4);
+            }
+        }
         if crate::cardmem::low_reserve() && cap.is_none() {
             // Only released handles live in this cache. Reduce its retention
             // gradually without forcing a full eviction on a single frame.
             self.limit = self.limit.min(self.kept_bytes.saturating_sub(16 << 20).max(32 << 20));
         }
+        // Reuse the frame sample for the full sweep instead of taking
+        // the budget lock once per texture while holding the store lock.
+        self.grace_frames = if legacy || f.used >= f.budget || self.limit == 0 {
+            0
+        } else if f.used > f.target() {
+            3
+        } else if crate::cardmem::low_reserve() || crate::host::tight_ram() {
+            12
+        } else {
+            45
+        };
         // Age only released textures. A camera turn may reuse recent handles.
         // Bound optional cleanup per frame to avoid a mass retirement spike.
         if !legacy && cap.is_none() {
@@ -2204,11 +2260,11 @@ impl Store {
             }
         }
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
-        if asked == 0 || !crate::cardmem::legacy_streaming() {
+        if asked == 0 || !legacy {
             return;
         }
+        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
@@ -2260,16 +2316,9 @@ impl Store {
 
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (&since, name) = self.kept.first_key_value()?;
-        let grace = match crate::cardmem::figures() {
-            None => 0,
-            Some(f) if f.used >= f.budget || self.limit == 0 => 0,
-            Some(f) if f.used > f.target() => 3,
-            Some(_) if crate::cardmem::low_reserve() => 12,
-            Some(_) => 45,
-        };
-        if !crate::cardmem::legacy_streaming()
+        if self.grace_frames != 0
             && self.kept_bytes <= self.limit.saturating_add(64 << 20)
-            && self.by_name.get(name).is_some_and(|s| frame.saturating_sub(s.kept_frame) < grace)
+            && self.by_name.get(name).is_some_and(|s| frame.saturating_sub(s.kept_frame) < self.grace_frames)
         {
             return None;
         }
@@ -2284,7 +2333,9 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        if crate::cardmem::legacy_streaming() {
+            self.going.push_back((crate::host::started(), frame, s.bytes));
+        }
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -2336,9 +2387,12 @@ pub(crate) fn submission() {
         m.store.trim();
         sync_kept_bytes(m);
     }
-    // With no cached textures and no live moves allowed, scanning the
-    // allocator under pressure cannot free anything.
-    if compact_enabled() || (kept_bytes() != 0 && crate::cardmem::figures().is_some_and(|f| f.used > f.target())) {
+    // Normal LRU trimming still runs every frame. When moves are disabled,
+    // a full heap walk can only reclaim idle handles. Space these optional
+    // fragmentation scans out while the allocator is busy with streaming.
+    if compact_enabled() || (frame.is_multiple_of(8) && kept_bytes() != 0
+        && crate::cardmem::figures().is_some_and(|f| f.used > f.target()))
+    {
         check_compaction();
     }
 }
@@ -2828,11 +2882,7 @@ const STAGED_MAX: u64 = 256 << 20;
 static STAGED: AtomicUsize = AtomicUsize::new(0);
 
 fn staged_cap() -> usize {
-    crate::host::available_physical_ram()
-        .into_iter()
-        .chain(crate::host::available_commit_headroom())
-        .min()
-        .map_or(0, |free| (free / 8).min(STAGED_MAX) as usize)
+    (crate::host::staging_headroom() / 8).min(STAGED_MAX) as usize
 }
 
 struct Snapshot(Vec<u8>);

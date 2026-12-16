@@ -859,10 +859,13 @@ pub(crate) fn budget_log(longest_ms: f64, cause: &str) {
     let mb = |b: u64| b >> 20;
     let a = crate::hostmem::now();
     let pool = |p: crate::hostmem::Pool| mb(a.pools[p as usize][crate::hostmem::Place::Card as usize]);
+    let headroom = crate::host::memory_headroom();
     tracing::info!(
         game_private_mib = mb(crate::host::private_resident()),
-        available_mib = ?crate::host::available_physical_ram().map(mb),
-        commit_headroom_mib = ?crate::host::available_commit_headroom().map(mb),
+        available_mib = ?headroom.map(|m| mb(m.0)),
+        commit_headroom_mib = ?headroom.map(|m| mb(m.1)),
+        tight_ram = crate::host::tight_ram(),
+        kept_mips_mib = mb(crate::mips::kept_bytes()),
         vram_used_mb = mb(f.used),
         target_mb = mb(f.target()),
         budget_mb = mb(f.budget),
