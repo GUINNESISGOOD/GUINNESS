@@ -258,7 +258,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float nz = 0.25 * (bL + dL + fL + hL) - eL;
     float maxL = max(max(max(bL, dL), max(fL, hL)), eL);
     float minL = min(min(min(bL, dL), min(fL, hL)), eL);
-    nz = saturate(abs(nz) * rcp(max(maxL - minL, 1e-5)));
+    float spanL = maxL - minL;
+    float invSpan = rcp(max(spanL, 1e-5));
+    nz = saturate(abs(nz) * invSpan);
     nz = -0.5 * nz + 1.0;
 
     float3 mn4 = min(min(b, d), min(f, h));
@@ -268,8 +270,16 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 hitMax = (1.0 - max(mx4, e)) * rcp(min(4.0 * mn4 - 4.0, -1e-5));
     float3 lobeRGB = max(-hitMin, hitMax);
 
+    // Favor coherent mid-contrast detail. Opposite slopes cancel at
+    // isolated impulses. Leave flat noise and strong silhouettes alone.
+    float slope = max(abs(dL - fL), abs(bL - hL));
+    float coherence = saturate(slope * invSpan);
+    float band = smoothstep(0.018, 0.085, spanL) * (1.0 - smoothstep(0.20, 0.48, spanL));
+    float detail = band * coherence * coherence;
+    float localStrength = s + 0.65 * s * (1.0 - s) * detail;
+
     // RCAS limit: 0.25 - 1/16 = 0.1875.
-    float lobe = max(-0.1875, min(max3(lobeRGB), 0.0)) * s * nz;
+    float lobe = max(-0.1875, min(max3(lobeRGB), 0.0)) * localStrength * nz;
     float3 outRGB = (lobe * (b + d + f + h) + e) * rcp(4.0 * lobe + 1.0);
 #endif
 
