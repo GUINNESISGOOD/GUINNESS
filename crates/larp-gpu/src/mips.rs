@@ -2083,7 +2083,7 @@ impl Store {
             add(NOT_FOUND, 1);
             return None;
         }
-        if s.hosted.unmade() {
+        if s.hosted.unmade() || s.hosted.mip_failed() {
             add(NOT_FOUND, 1);
             return None;
         }
@@ -2124,6 +2124,10 @@ impl Store {
         let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
         s.users = s.users.saturating_sub(1);
         if s.users > 0 {
+            return;
+        }
+        if s.hosted.mip_failed() {
+            self.by_name.remove(&name);
             return;
         }
         let Some(bytes) = s.hosted.bytes() else {

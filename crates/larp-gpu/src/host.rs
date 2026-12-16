@@ -9005,7 +9005,6 @@ impl Host {
         seen_idx.reserve(estimate);
         let mut shows = Vec::new();
         let mut unpublished = Vec::new();
-        let mut blocked: FastSet<usize> = FastSet::default();
         let mut buffers = Vec::new();
         let mut gpu_holds = Vec::new();
         // Pre-resolve every op's texture index once in O(1) so wave-batched
@@ -9024,7 +9023,7 @@ impl Host {
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
                         resolved.push(ResolvedOp::Upload { op_idx, into: i });
                     } else {
-                        blocked.insert(std::sync::Arc::as_ptr(into) as usize);
+                        into.fail_mip();
                     }
                 }
                 Op::GpuUpload { into, prepared, .. } => {
@@ -9033,23 +9032,26 @@ impl Host {
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
                         resolved.push(ResolvedOp::GpuUpload { op_idx, into: i });
                     } else {
-                        blocked.insert(std::sync::Arc::as_ptr(into) as usize);
+                        into.fail_mip();
                     }
                 }
                 Op::Copy { from, into, .. } => {
+                    if from.mip_failed() || std::sync::Arc::ptr_eq(from, into) {
+                        into.fail_mip();
+                        continue;
+                    }
                     if let (Some(f), Some(i)) = (
                         find(&mut seen, &mut seen_idx, from),
                         find(&mut seen, &mut seen_idx, into),
                     ) {
                         resolved.push(ResolvedOp::Copy { op_idx, from: f, into: i });
                     } else {
-                        blocked.insert(std::sync::Arc::as_ptr(into) as usize);
+                        into.fail_mip();
                     }
                 }
                 Op::Shows { handle, hosted } => {
                     let made = find(&mut seen, &mut seen_idx, hosted).is_some();
-                    let key = std::sync::Arc::as_ptr(hosted) as usize;
-                    if publish_staged_show(made, !blocked.contains(&key)) {
+                    if publish_staged_show(made, !hosted.mip_failed()) {
                         shows.push((*handle, hosted.clone()));
                     } else {
                         unpublished.push((*handle, hosted.clone()));

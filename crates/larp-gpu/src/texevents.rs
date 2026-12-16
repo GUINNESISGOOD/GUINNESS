@@ -440,6 +440,8 @@ pub(crate) struct Hosted {
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
     ready: AtomicBool,
+    // Copy state and content validity are independent for staged generations.
+    mip_failed: AtomicBool,
     /// The submission whose lists its first drain's copy went ahead of (0:
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
@@ -675,6 +677,7 @@ impl Hosted {
             made: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
+            mip_failed: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),
@@ -736,6 +739,7 @@ impl Hosted {
             made,
             kind: self.kind,
             ready: AtomicBool::new(false),
+            mip_failed: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),
@@ -871,6 +875,15 @@ impl Hosted {
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
         self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+    }
+
+    /// Later drains can inherit levels from this same generation.
+    pub(crate) fn fail_mip(&self) {
+        self.mip_failed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn mip_failed(&self) -> bool {
+        self.mip_failed.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The host had no memory for it (it never will).
