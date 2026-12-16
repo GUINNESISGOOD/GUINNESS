@@ -813,9 +813,12 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get().and_then(Option::as_ref)
 }
 
-/// Request a mesh PSO while the title is still recording its list.
-pub(super) fn anticipate_mesh(p: &Arc<Pending>) {
-    if !p.mesh || p.made.get().is_some() || p.anticipated.load(Ordering::Relaxed) {
+/// Request mesh and asynchronous geometry PSOs while the title is still recording its list.
+pub(super) fn anticipate_geometry(p: &Arc<Pending>) {
+    if p.made.get().is_some()
+        || p.anticipated.load(Ordering::Relaxed)
+        || (!p.mesh && !p.is_async_geometry())
+    {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none()

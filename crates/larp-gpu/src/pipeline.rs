@@ -897,14 +897,14 @@ pub(crate) fn bound(this: This) {
     }
 }
 
-/// Begin mesh PSO preparation at the front-list bind.
-pub(crate) fn anticipate_mesh(this: This) {
+/// Begin geometry PSO preparation at the front-list bind.
+pub(crate) fn anticipate_geometry(this: This) {
     if this.is_null() {
         return;
     }
     // SAFETY: this is a live object passed to the pipeline binding API.
     if unsafe { (*this).table() } == FUNCTIONS.0.as_ptr() {
-        make::anticipate_mesh(&pipeline(this).host);
+        make::anticipate_geometry(&pipeline(this).host);
     }
 }
 

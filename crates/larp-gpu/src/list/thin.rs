@@ -314,7 +314,7 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
-        crate::pipeline::anticipate_mesh(pipeline);
+        crate::pipeline::anticipate_geometry(pipeline);
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -1992,7 +1992,7 @@ extern "system" fn list_close(this: This) -> HRESULT {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let list = front(this);
     if !list.closed && list.recording.is_some() {
-        crate::pipeline::anticipate_mesh(pipeline);
+        crate::pipeline::anticipate_geometry(pipeline);
         list.retain(pipeline);
         list.put(SET_PIPELINE, &[pipeline as u64]);
     }
