@@ -1,5 +1,11 @@
 # Guinness Launcher
 
+## 0.4.2-beta.2
+
+- Retry unresolved descriptors and prevent incomplete mip generations from propagating through copies or the texture cache.
+- Order GPU buffer snapshots with scoped barriers and retire displaced views outside descriptor locks.
+- Batch copy preparation, reuse upload and planning storage, and request geometry pipelines earlier during recording.
+
 ## 0.4.2-beta.1
 
 - Reduce host-GPU fence waits and tighten completion handling so the CPU blocks less on GPU fences.
