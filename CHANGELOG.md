@@ -1,5 +1,13 @@
 # Guinness Launcher
 
+## 0.5.0-rc.1
+
+- Limit admission to the released mip cache during streaming bursts. Scale retention with available RAM and GPU headroom.
+- Release idle staging arenas, read buffers and CPU snapshots under RAM pressure.
+- Reduce command recording work for mip copies, compute detiling, pipeline holds and upload views.
+- Sharpen coherent mid-contrast details in the existing DLSS RCAS pass.
+- Include idle mip usage and RAM pressure in the five-second memory summary.
+
 ## 0.4.2-beta.2
 
 - Retry unresolved descriptors and prevent incomplete mip generations from propagating through copies or the texture cache.

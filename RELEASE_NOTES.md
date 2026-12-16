@@ -1,22 +1,32 @@
-# Guinness 0.4.2 Beta 2
+# Guinness 0.5.0 RC 1
 
-Opt in through the **Beta update channel** in launcher settings. Stable installations stay on the stable channel.
+This release candidate is available through the launcher's **Beta update channel**. The stable channel stays on the stable release.
 
-## Texture and buffer correctness
+## Changes since 0.4.2 Beta 2
 
-- Track failed mip copies across submission boundaries. A texture that inherits missing levels cannot replace the last published version or supply a cache hit.
-- Retry unresolved buffer views on subsequent binds. A temporary placeholder or failed padded allocation no longer counts as a successful resolution.
-- Recheck staged descriptor tables after texture writes. Retire displaced view references outside the descriptor lock.
-- Preserve raw buffer access for compatible 32-bit data and order GPU buffer snapshots with scoped barriers before and after the copy.
+### Streaming and memory
 
-## Frame preparation
+- Close a gap that let the cache of released textures grow past its intended ceiling when many handles were released in one frame. Once the cleanup allowance runs out, excess entries no longer enter the cache.
+- Scale idle texture retention down as the GPU approaches its target. Keep a small reserve for quick camera turns when there is room. Active texture levels and the DXGI target are unchanged.
+- Share a short-lived Windows memory sample across streaming workers. Use both free physical RAM and commit headroom, with separate thresholds for entering and leaving pressure mode.
+- Reclaim large idle read buffers and CPU snapshots first. Allow an inactive upload queue to release its last arena after five seconds of inactivity under RAM pressure, only once all pieces have been submitted and completed.
+- Release upload resources outside producer locks. A busy queue no longer prevents cleanup on other queues.
+- Keep ordinary texture retirement active every frame and space out optional heap fragmentation scans when live relocation is disabled.
 
-- Batch compatible upload work by preparation phase while retaining destination dependencies, queue ordering and submission checks.
-- Share upload chunks across small writes and reuse temporary planning storage to reduce repeated allocations.
-- Request eligible depth-tested geometry pipelines during command recording, alongside mesh pipelines. This gives compilation workers more time before the draw needs its pipeline.
+### CPU and GPU command recording
 
-## Scope and validation
+- Record ordered texture copies from contiguous spans of the original operation list. Split batches before a resource changes between copy source and destination.
+- Retain each shared upload and GPU scratch resource once per drain, before taking duplicate references. Keep the reservation alive through GPU completion.
+- Bind the compute pipeline and root signature once per detiling batch. Constants and resource addresses still update per dispatch.
+- Combine pipeline name tracking and lifetime tracking on the first bind per command list. Remove redundant upload range scans during descriptor resolution.
 
-This build adapts selected descriptor, barrier, upload and mip changes from [VODKA v0.7.6](https://github.com/skuza-oss/vodka/releases/tag/v0.7.6) (17b0a51, 7e11294, b3fd722, 3f1f5ef, 19c68e6) to the Guinness renderer.
+### Image quality
 
-Draw order, render resolution, VRAM targets and user-selected Reflex settings are unchanged. No new settings are required. This is a build-only prerelease. Gameplay, remaining visual artifacts and frame-rate changes have not been verified.
+- The DLSS RCAS pass now adds local contrast to coherent mid-contrast features. Flat areas, isolated bright pixels and high-contrast silhouettes receive less extra sharpening.
+- Keep the existing noise damping, HDR highlight bounds, alpha and sharpening control. No extra full-screen pass or render target is needed. CAS and FSR are unchanged.
+
+### Diagnostics and scope
+
+The five-second memory summary now reports RAM pressure and idle mip cache size alongside frame timing. No new settings, resolution changes, draw-distance reductions or changes to frame generation are required.
+
+Build-only validation. Gameplay, shader appearance, memory savings and FPS changes have not been measured on this candidate.
