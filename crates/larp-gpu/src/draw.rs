@@ -729,7 +729,7 @@ pub(crate) struct State {
     fed_table_srv_cache: crate::host::FastMap<(usize, u64, u32), (u32, u32)>,
     /// `(list_id, refresh_epoch, stage_seq, objects_emptied, stage_moved)` for
     /// `table_srv_slot_cache`.
-    table_srv_cache_key: (u64, u64, u64, u64, u64),
+    table_srv_cache_key: (u64, u64, u64, u64, u64, u64),
     /// Per-list cache of dynamic `HostHeap` `(slot, bias)` descriptors for non-staged
     /// Tier-3 table SRVs keyed by `(heap_key, record_i, record_gen, encoded_shape)`.
     table_srv_slot_cache: crate::host::FastMap<(usize, u32, u32, u8), (u32, u32)>,
@@ -1361,7 +1361,7 @@ impl State {
         self.srv_pad_gpu_cache.clear();
         self.fed_pad_gpu_cache.clear();
         self.fed_table_srv_cache.clear();
-        self.table_srv_cache_key = (0, 0, 0, 0, 0);
+        self.table_srv_cache_key = (0, 0, 0, 0, 0, 0);
         self.table_srv_slot_cache.clear();
         self.null_shape_slots.clear();
         self.bundle_cache.clear();
@@ -3397,7 +3397,7 @@ impl State {
         srv_pad_gpu_cache.clear();
         fed_pad_gpu_cache.clear();
         fed_table_srv_cache.clear();
-        *table_srv_cache_key = (0, 0, 0, 0, 0);
+        *table_srv_cache_key = (0, 0, 0, 0, 0, 0);
         table_srv_slot_cache.clear();
         null_shape_slots.clear();
         bundle_cache.clear();
@@ -4644,6 +4644,7 @@ impl State {
                     crate::descriptor::stage::seq(),
                     self.seen.objects_emptied,
                     crate::descriptor::stage::moved(),
+                    self.seen.textures_emptied,
                 );
                 if self.table_srv_cache_key != key {
                     self.table_srv_cache_key = key;
@@ -7090,12 +7091,10 @@ impl State {
                 if let Some(copy) = crate::heapfeed::copy_holding(at, copy_len) {
                     hold_fed_once(&mut self.fed_held, list, copy, at, copy_len, Who::TableSrv);
                     inc_promoted_srv(11);
-                    let va = list
-                        .card_srv_padded(copy, at, copy_len, need)
-                        .unwrap_or_else(|| crate::shadow::zeros().unwrap_or(0));
-                    if va != 0 {
-                        self.fed_pad_gpu_cache.insert(pad_key, va);
-                    }
+                    let Some(va) = list.card_srv_padded(copy, at, copy_len, need).filter(|&v| v != 0) else {
+                        return zeros();
+                    };
+                    self.fed_pad_gpu_cache.insert(pad_key, va);
                     return (va, 0);
                 }
                 return zeros();
@@ -7149,9 +7148,7 @@ impl State {
             let left = shadow.left(address);
             let refresh_len = len.min(left);
             if refresh_len == 0 {
-                let ans = zeros();
-                self.srv_gpu_cache.insert(cache_key, ans);
-                return ans;
+                return zeros();
             }
             let gpu = shadow.gpu(address);
             let offset = shadow.offset(address);
@@ -7203,27 +7200,21 @@ impl State {
             }
             let copy_len = refresh_len.min(need);
             if copy_len == 0 && crate::host::shadow_pad_elide() {
-                let ans = zeros();
-                self.srv_gpu_cache.insert(cache_key, ans);
-                return ans;
+                return zeros();
             }
             inc_promoted_srv(6);
             if crate::cut_trace() {
                 tracing::info!(frame = crate::frame::current(), copy_len, need, max_bytes,
                     pieces = shadow.pieces_buffer(), held = shadow.only_held(), "shadow SRV padding");
             }
-            let va = list
-                .card_srv_padded(&shadow, address, copy_len, need)
-                .unwrap_or_else(|| crate::shadow::zeros().unwrap_or(0));
-            let ans = (va, 0);
-            if va != 0 {
-                self.srv_pad_gpu_cache.insert(cache_key, ans);
-            }
-            return ans;
+            let Some(va) = list.card_srv_padded(&shadow, address, copy_len, need).filter(|&v| v != 0) else {
+                return zeros();
+            };
+            self.srv_pad_gpu_cache.insert(cache_key, (va, 0));
+            return (va, 0);
         }
-        let ans = zeros();
-        self.srv_gpu_cache.insert(cache_key, ans);
-        ans
+        // A missing backing resource may become available on the next draw.
+        zeros()
     }
 
     /// Lazily allocates (at most once per `(heap_key, encoded_shape)` per list)
@@ -7612,7 +7603,9 @@ impl State {
                 inc_promoted_table_srv(if is_raw_srv { 2 } else { 4 });
                 return Some((q.index, bias));
             }
-            if !adapt(actual) && !(is_raw_uav && actual == (crate::descriptor::host::UAV_SHAPE | 10)) {
+            if !adapt(actual) && !(is_raw_uav && actual == (crate::descriptor::host::UAV_SHAPE | 10))
+                && !(is_raw_srv && actual == 10)
+            {
                 inc_promoted_table_srv(8);
                 note_shape_mismatch(uav, base_shape, actual);
                 let slot = self.null_view_of_shape(heap_key, host, encoded_shape, kind)?;
@@ -7648,10 +7641,11 @@ impl State {
                         inc_promoted_table_srv(if is_raw_srv { 2 } else { 5 });
                         return Some((index, bias));
                     }
-                    // Xbox raw buffer stores/atomics execute natively on typed buffer UAVs
-                    // (e.g. `R32_UINT`, shape `UAV_SHAPE | 10`). Re-create a cached raw UAV
-                    // (`R32_TYPELESS | FLAG_RAW`, `UAV_SHAPE | 11`) over the same shadow copy.
-                    if is_raw_uav && actual == (crate::descriptor::host::UAV_SHAPE | 10) {
+                    // Reinterpret typed buffer loads and stores through a
+                    // raw descriptor over the same tracked shadow copy.
+                    if (is_raw_uav && actual == (crate::descriptor::host::UAV_SHAPE | 10))
+                        || (is_raw_srv && actual == 10)
+                    {
                         already_readable = true;
                         Some(taken.view().clone())
                     } else if adapt(actual) {
@@ -7700,14 +7694,14 @@ impl State {
         if is_raw_srv {
             if !self.upload_blocks.is_empty()
                 && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
-                && len > 0
+                && len >= 4
                 && address.is_multiple_of(4)
                 && self.in_upload_block(address)
                 && let Some((buf, offset, block_left)) = self.upload_view_resource(list, address)
             {
                 let bias = (offset & 15) as u32;
                 let avail = u64::from(len).min(block_left);
-                if offset >= u64::from(bias) && avail > 0 {
+                if offset >= u64::from(bias) && avail >= 4 {
                     let slot = self.single(heap_key, host)?;
                     host.raw_at(slot, &buf, offset - u64::from(bias), avail + u64::from(bias));
                     self.table_srv_slot_cache.insert(slot_key, (slot, bias));
@@ -7716,12 +7710,12 @@ impl State {
                 }
             }
             if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(&view)
-                && len > 0
+                && len >= 4
                 && address.is_multiple_of(4)
                 && !crate::shadow::in_null_page(address)
             {
                 let refresh_len = len.min(shadow.left(address));
-                if refresh_len > 0 {
+                if refresh_len >= 4 {
                     if shadow.only_held() {
                         shadow.owned_use(list, address, refresh_len, Ask::sized(Who::TableSrv, refresh_len));
                     } else {
@@ -7745,7 +7739,7 @@ impl State {
             }
         }
         let slot = self.single(heap_key, host)?;
-        let resource = if is_raw_uav {
+        let (resource, resolved) = if is_raw_uav {
             host.make_held_raw_uav(slot, &view)
         } else {
             host.make_held(slot, &view)
@@ -7759,7 +7753,11 @@ impl State {
         let actual = host.slot_shape(slot);
         if actual == base_shape {
             let bias = if is_raw_view { u32::from(host.slot_shift(slot)) } else { 0 };
-            self.table_srv_slot_cache.insert(slot_key, (slot, bias));
+            // Neutral textures can match the requested shape. Keep them
+            // alive for this draw, but retry the real view on the next bind.
+            if resolved {
+                self.table_srv_slot_cache.insert(slot_key, (slot, bias));
+            }
             inc_promoted_table_srv(if is_raw_srv { 3 } else { 6 });
             return Some((slot, bias));
         }
@@ -9056,21 +9054,27 @@ impl State {
                 }
             },
             Some(view) => {
-                let index = match kept_as(Own::View) {
-                    Some(index) => index,
+                let (index, resolved) = match kept_as(Own::View) {
+                    Some(index) => (index, true),
                     None => {
                         let index = self.single(heap_key, host)?;
-                        if let Some(resource) = host.make_held(index, &view) {
+                        let (resource, resolved) = host.make_held(index, &view);
+                        if let Some(resource) = resource {
                             self.held.push(HeldResource(resource));
                         }
-                        index
+                        (index, resolved)
                     }
                 };
                 null_read(&view);
                 let steady = after(&view, None);
                 count(single_kind);
                 as_constants();
-                Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
+                Some(Entry {
+                    word: index,
+                    owed: !resolved || steady.is_none(),
+                    lasts: lasts_of(steady),
+                    own: if resolved { Own::View } else { Own::None },
+                })
             }
             None => {
                 once!("table entry: one its layout names holds no view, it is given the null slot");
@@ -9109,12 +9113,15 @@ impl State {
             return Some(host.title_null());
         };
         let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, &view) {
+        let (resource, resolved) = host.make_held(index, &view);
+        if let Some(resource) = resource {
             self.held.push(HeldResource(resource));
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        self.byte_views.insert(key, index);
+        if resolved {
+            self.byte_views.insert(key, index);
+        }
         Some(index)
     }
 
@@ -9133,7 +9140,7 @@ impl State {
         kind: ResourceType,
     ) -> Option<u32> {
         let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, twin) {
+        if let (Some(resource), _) = host.make_held(index, twin) {
             self.held.push(HeldResource(resource));
         }
         readable(list, kind, view, None);

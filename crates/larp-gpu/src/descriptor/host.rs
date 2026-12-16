@@ -1717,9 +1717,9 @@ impl HostHeap {
     }
 
     /// Makes slot `index` (a single slot of a list) from `view`, falling back
-    /// to a neutral texture or a matching null view. Returns the resource for
-    /// the list to hold.
-    pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+    /// to a neutral texture or a matching null view. Return the resource to
+    /// retain and whether the requested view was actually created.
+    pub(crate) fn make_held(&self, index: u32, view: &View) -> (Option<ID3D12Resource>, bool) {
         #[cfg(feature = "diagnostics")]
         {
             crate::nullviews::clear();
@@ -1727,6 +1727,7 @@ impl HostHeap {
         }
         let at = self.write_cpu(index);
         let kept = make(view, at);
+        let resolved = kept.is_some();
         let (stand_in, fallback_shape) = if kept.is_none() {
             neutral_for(view, at)
         } else {
@@ -1742,7 +1743,7 @@ impl HostHeap {
         if let Some(Some(resource)) = &kept {
             crate::host::shown_after_let_go(resource, index, "held by a list");
         }
-        kept.flatten().or(stand_in)
+        (kept.flatten().or(stand_in), resolved)
     }
 
     /// Makes slot `index` (a single slot of a list) from `view`, forcing a
@@ -1750,7 +1751,7 @@ impl HostHeap {
     /// D3D12_BUFFER_UAV_FLAG_RAW`, `UAV_SHAPE | 11`) view so promoted
     /// `RWByteAddressBuffer` bindings never fall back to null when the title
     /// staged a typed buffer UAV (`UAV_SHAPE | 10`).
-    pub(crate) fn make_held_raw_uav(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+    pub(crate) fn make_held_raw_uav(&self, index: u32, view: &View) -> (Option<ID3D12Resource>, bool) {
         #[cfg(feature = "diagnostics")]
         {
             crate::nullviews::clear();
@@ -1758,6 +1759,7 @@ impl HostHeap {
         }
         let at = self.write_cpu(index);
         let kept = make_raw_uav(view, at);
+        let resolved = kept.is_some();
         let (stand_in, fallback_shape) = if kept.is_none() {
             neutral_for(view, at)
         } else {
@@ -1773,7 +1775,7 @@ impl HostHeap {
         if let Some(Some(resource)) = &kept {
             crate::host::shown_after_let_go(resource, index, "held by a list");
         }
-        kept.flatten().or(stand_in)
+        (kept.flatten().or(stand_in), resolved)
     }
 
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
