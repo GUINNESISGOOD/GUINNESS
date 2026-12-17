@@ -1,32 +1,33 @@
-# Guinness 0.5.0 RC 1
+# Guinness 0.5.0 RC 2
 
-This release candidate is available through the launcher's **Beta update channel**. The stable channel stays on the stable release.
+This release candidate is available through the launcher's opt-in **Beta** channel. The stable channel is unchanged.
 
-## Changes since 0.4.2 Beta 2
+## Changes since RC 1
 
-### Streaming and memory
+### Textures and visibility
 
-- Close a gap that let the cache of released textures grow past its intended ceiling when many handles were released in one frame. Once the cleanup allowance runs out, excess entries no longer enter the cache.
-- Scale idle texture retention down as the GPU approaches its target. Keep a small reserve for quick camera turns when there is room. Active texture levels and the DXGI target are unchanged.
-- Share a short-lived Windows memory sample across streaming workers. Use both free physical RAM and commit headroom, with separate thresholds for entering and leaving pressure mode.
-- Reclaim large idle read buffers and CPU snapshots first. Allow an inactive upload queue to release its last arena after five seconds of inactivity under RAM pressure, only once all pieces have been submitted and completed.
-- Release upload resources outside producer locks. A busy queue no longer prevents cleanup on other queues.
-- Keep ordinary texture retirement active every frame and space out optional heap fragmentation scans when live relocation is disabled.
+- Keep depth-copy descriptors alive until the GPU has finished with the command list. A busy queue can use a separate descriptor heap when all pooled slots are in use.
+- Respect explicit mip limits and static sampler border colors for four-texel gathers, including offset gathers. This affects depth pyramid lookups near the edges of the screen.
+- Include the console's secondary mip bias before applying the existing upscaler compensation.
+- Prefer paired execution for the single-wave visibility shader on 32-lane GPUs. Preserve ballot results and lane selection across the two halves of a 64-lane wave. Retain the normal translation path if pairing is unavailable.
 
-### CPU and GPU command recording
+### Reflections and fine detail
 
-- Record ordered texture copies from contiguous spans of the original operation list. Split batches before a resource changes between copy source and destination.
-- Retain each shared upload and GPU scratch resource once per drain, before taking duplicate references. Keep the reservation alive through GPU completion.
-- Bind the compute pipeline and root signature once per detiling batch. Constants and resource addresses still update per dispatch.
-- Combine pipeline name tracking and lifetime tracking on the first bind per command list. Remove redundant upload range scans during descriptor resolution.
+- Only use reflection hit distances from the same frame as the surface guides. Reject incompatible texture shapes and keep invalid values out of the half-precision output.
+- Include the high byte when checking for empty packed normals. Read gloss from the normal sample when the title packs them together.
+- Use a direct pixel mapping for exact half-resolution reflection guides. Keep the general mapping for odd or nonstandard sizes.
 
-### Image quality
+### Frame preparation
 
-- The DLSS RCAS pass now adds local contrast to coherent mid-contrast features. Flat areas, isolated bright pixels and high-contrast silhouettes receive less extra sharpening.
-- Keep the existing noise damping, HDR highlight bounds, alpha and sharpening control. No extra full-screen pass or render target is needed. CAS and FSR are unchanged.
+- Share reusable command metadata between translation and recording threads within the existing 8 MiB shared pool budget.
+- Skip repeated object pins across alternating binds and reuse storage for retained references.
+- Handle a single pending command list without a rank table. Larger submissions reuse their queue index when the submitting thread helps workers finish translation.
+- Visit only active vertex slots while retaining empty gaps in the binding range. Draw and submission order remain unchanged.
 
-### Diagnostics and scope
+### Scope and validation
 
-The five-second memory summary now reports RAM pressure and idle mip cache size alongside frame timing. No new settings, resolution changes, draw-distance reductions or changes to frame generation are required.
+No changes to resolution, draw distance, sharpening controls, frame generation settings or VRAM targets. The shader translator changed, so the first run may rebuild cached shaders.
 
-Build-only validation. Gameplay, shader appearance, memory savings and FPS changes have not been measured on this candidate.
+Build and packaging checks only. The effect on visible artifacts, frame pacing and memory use has not yet been verified in gameplay.
+
+Adapted from LarpCity's [depth descriptor lifetime](https://git.larpcity.xyz/larpcity/larp/commit/1429039b1b01dd33500af7e40c52eb4850b285a4), [texture gather](https://git.larpcity.xyz/larpcity/larp/commit/b824b0d2785870d23d189304f8a7558cfaf850b6), [sampler bias](https://git.larpcity.xyz/larpcity/larp/commit/5467467fc97bff06d5ba0dc604cf9bf16681df8c) and [wave pairing](https://git.larpcity.xyz/larpcity/larp/commit/38d35b8a0e28322736db6bfba945636b6bb77969) changes.

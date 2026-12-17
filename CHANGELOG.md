@@ -1,5 +1,12 @@
 # Guinness Launcher
 
+## 0.5.0-rc.2
+
+- Keep depth-copy descriptors valid until GPU completion and correct mip selection and border taps for explicit texture gathers.
+- Pair lanes for the single-wave visibility shader on 32-lane hardware and preserve ballot results across both halves.
+- Match reflection guides to the surface frame, handle packed normal data and reuse the gloss sample in Ray Reconstruction.
+- Recycle command metadata across threads within the existing pool budget. Reduce repeated object pins, scheduler allocations and unused vertex-slot scans.
+
 ## 0.5.0-rc.1
 
 - Limit admission to the released mip cache during streaming bursts. Scale retention with available RAM and GPU headroom.
