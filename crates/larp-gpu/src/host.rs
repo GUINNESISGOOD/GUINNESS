@@ -3010,11 +3010,37 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with a pass for
-/// each command that writes a twin of a depth plane (a handful a frame)
-/// the ring is far from coming round.
+// LarpCity 1429039b, adapted for partial plane ranges. A recording may
+// survive many turns of the old ring before it is submitted. Lease all
+// views for a pass together so the bound heap never changes mid-pass.
 const PLANE_VIEWS: u32 = 256;
+type PlaneIndices = smallvec::SmallVec<[u32; 8]>;
+
+struct PlaneViews {
+    free: &'static Mutex<Vec<u32>>,
+    indices: PlaneIndices,
+    overflow: Option<ID3D12DescriptorHeap>,
+}
+
+impl Drop for PlaneViews {
+    fn drop(&mut self) {
+        if !self.indices.is_empty() {
+            self.free.lock().unwrap_or_else(|e| e.into_inner()).extend(self.indices.drain(..));
+        }
+    }
+}
+
+// Lists may be reset while the queue still references their descriptors.
+// Retirement delays both free-list reuse and overflow heap destruction.
+struct PlaneLease(Option<PlaneViews>);
+
+impl Drop for PlaneLease {
+    fn drop(&mut self) {
+        if let Some(views) = self.0.take() {
+            retire(views);
+        }
+    }
+}
 
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
@@ -3024,7 +3050,7 @@ struct PlanePass {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    free: Mutex<Vec<u32>>,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -3058,7 +3084,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
+                free: Mutex::new((0..PLANE_VIEWS).rev().collect()),
                 made: Mutex::default(),
             })
         }
@@ -3210,7 +3236,7 @@ impl PlanePass {
 /// (`HostList::pass_state_left`).
 fn record_plane_pass(
     range: [u32; 6],
-    list: &ID3D12GraphicsCommandList,
+    owner: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) {
@@ -3236,10 +3262,36 @@ fn record_plane_pass(
     if slice_count == 0 || mip_count == 0 {
         return;
     }
-    // Hoist invariant heap/root/pipeline/topology setup outside the slice*mip loop.
-    // SAFETY: an open list and live pass objects (alive for the process).
+    let Some(count) = range[1].checked_mul(range[3]).filter(|&n| n != 0) else { return };
+    let indices: PlaneIndices = {
+        let mut free = pass.free.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(start) = free.len().checked_sub(count as usize) {
+            free.drain(start..).collect()
+        } else {
+            PlaneIndices::new()
+        }
+    };
+    let mut lease = PlaneViews { free: &pass.free, indices, overflow: None };
+    let (heap, cpu_base, gpu_base) = if lease.indices.is_empty() {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: count,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        // SAFETY: create a dedicated shader-visible heap, held with this list.
+        let heap: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc) }
+            .unwrap_or_else(|e| fail(format_args!("depth plane descriptor allocation failed ({e})")));
+        lease.overflow = Some(heap.clone());
+        // SAFETY: both handles are from the live overflow heap.
+        unsafe { (heap.clone(), heap.GetCPUDescriptorHandleForHeapStart().ptr, heap.GetGPUDescriptorHandleForHeapStart().ptr) }
+    } else {
+        (pass.views.clone(), pass.cpu, pass.gpu)
+    };
+    let list = &owner.list;
+    // SAFETY: an open list and live objects held through completion.
     unsafe {
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetDescriptorHeaps(&[Some(heap)]);
         list.SetGraphicsRootSignature(&root);
         list.SetPipelineState(&pipeline);
         list.IASetPrimitiveTopology(
@@ -3249,7 +3301,8 @@ fn record_plane_pass(
     let mut last_dims: (u32, u32) = (0, 0);
     for slice in range[2]..range[2] + range[3] {
         for mip in range[0]..range[0] + range[1] {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let index = (slice - range[2]) * range[1] + (mip - range[0]);
+            let slot = lease.indices.get(index as usize).copied().unwrap_or(index);
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -3279,10 +3332,10 @@ fn record_plane_pass(
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
             let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
+                ptr: cpu_base + (slot * pass.step) as usize,
             };
             let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
+                ptr: gpu_base + u64::from(slot * pass.step),
             };
             // SAFETY: an open list; a slot of our heap; live resources and
             // objects (the pass's own live as long as the process).
@@ -3314,6 +3367,7 @@ fn record_plane_pass(
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
+    owner.hold(Box::new(PlaneLease(Some(lease))));
 }
 
 /// Records into `list` the copy of the subresources `sub` (a barrier's
@@ -13437,7 +13491,7 @@ impl HostList {
             }
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(range, &self.list, &depth.texture, &plane.texture);
+            record_plane_pass(range, self, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
