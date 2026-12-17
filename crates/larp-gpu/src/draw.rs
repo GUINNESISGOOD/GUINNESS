@@ -4241,10 +4241,14 @@ impl State {
             let mut whole = true;
             let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
             let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if slots & 1 << slot == 0 {
-                    continue;
-                }
+            // Visit only slots the layout consumes, in ascending order.
+            // Keep holes zeroed in the contiguous D3D12 binding range.
+            let mut active = slots;
+            while active != 0 {
+                let slot = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let v = self.vertex[slot];
+                let view = &mut views[slot];
                 count = slot + 1;
                 if v.address == 0 || v.size == 0 {
                     continue;

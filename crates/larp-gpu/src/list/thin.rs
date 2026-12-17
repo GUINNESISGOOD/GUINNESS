@@ -247,9 +247,9 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    /// Direct-mapped hints for alternating PSO, heap and resource binds.
+    /// The actual pins stay in refs or inner.refs until close or abandonment.
+    pinned: [usize; 8],
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -273,13 +273,14 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        let slot = ((addr >> 4) ^ (addr >> 10)) & (self.pinned.len() - 1);
+        if self.pinned[slot] == addr {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+        self.pinned[slot] = addr;
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -293,7 +294,7 @@ impl Front {
         self.chunk.uploads.clear();
         self.chunk.words.clear();
         self.chunk.records.clear();
-        self.last_ref = 0;
+        self.pinned.fill(0);
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -371,14 +372,17 @@ impl Front {
             std::mem::replace(&mut self.chunk, ReplayChunk::with_buffer(take_word_buf()))
         };
         let word_count = words.len() as u64;
-        let refs = std::mem::take(&mut self.refs);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.pending.push_back(words);
             inner.advance_by(&recording.handed_words, word_count);
             inner.advance(&recording.handed);
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
+            if !self.refs.is_empty() {
+                if inner.refs.is_empty() {
+                    std::mem::swap(&mut inner.refs, &mut self.refs);
+                } else {
+                    inner.refs.append(&mut self.refs);
+                }
             }
             let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
             if newly_scheduled && let Some(t) = inner.trace_mut() {
@@ -434,18 +438,44 @@ const POOL_BYTES: usize = 8 << 20;
 /// Streams kept to use again, at most 1,024 and [`POOL_BYTES`].
 struct Pool {
     streams: Vec<Vec<u64>>,
+    records: Vec<Vec<CommandRecord>>,
     bytes: usize,
 }
 
 impl Pool {
     const fn new() -> Self {
-        Pool { streams: Vec::new(), bytes: 0 }
+        Pool { streams: Vec::new(), records: Vec::new(), bytes: 0 }
     }
 
     fn take(&mut self) -> Option<Vec<u64>> {
         let s = self.streams.pop()?;
         self.bytes -= s.capacity() * 8;
         Some(s)
+    }
+
+    // Translator threads return metadata that recording threads consume.
+    // Charge both arrays to the same budget and refill under one lock.
+    fn keep_records(&mut self, r: &mut Vec<CommandRecord>) {
+        let bytes = r.capacity() * std::mem::size_of::<CommandRecord>();
+        if bytes != 0 && self.records.len() < 1024 && r.capacity() <= 16 * CHUNK && self.bytes + bytes <= POOL_BYTES {
+            r.clear();
+            self.bytes += bytes;
+            self.records.push(std::mem::take(r));
+        }
+    }
+
+    fn refill_records(&mut self) {
+        if self.records.is_empty() {
+            return;
+        }
+        let _ = RECORD_BUFFERS.try_with(|buffers| {
+            let mut local = buffers.borrow_mut();
+            let count = TLS_WORDS_BATCH.min(TLS_WORDS_MAX.saturating_sub(local.len())).min(self.records.len());
+            for r in self.records.drain(self.records.len() - count..) {
+                self.bytes -= r.capacity() * std::mem::size_of::<CommandRecord>();
+                local.push(r);
+            }
+        });
     }
 
     /// Move a stream into the pool only if it fits.
@@ -476,6 +506,7 @@ fn take_word_buf() -> Vec<u64> {
     let mut n = 0;
     {
         let mut pool = held(&WORDS);
+        pool.refill_records();
         while n < TLS_WORDS_BATCH {
             if let Some(s) = pool.take() {
                 pulled[n] = Some(s);
@@ -503,39 +534,46 @@ fn take_word_buf() -> Vec<u64> {
 }
 
 fn give_back(mut chunks: Vec<ReplayChunk>) {
-    for chunk in &mut chunks {
-        recycle_record_buffer(&mut chunk.records);
-    }
-    recycle_words(chunks.iter_mut().map(|chunk| &mut chunk.words), &WORDS);
+    recycle_chunks(&mut chunks, &WORDS);
 }
 
 #[cfg(test)]
-fn give_back_to(mut streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
-    recycle_words(streams.iter_mut(), pool);
+fn give_back_to(streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
+    let mut chunks: Vec<_> = streams.into_iter().map(|words| ReplayChunk { words, ..Default::default() }).collect();
+    recycle_chunks(&mut chunks, pool);
 }
 
-fn recycle_words<'a>(
-    mut streams: impl ExactSizeIterator<Item = &'a mut Vec<u64>>,
-    pool: &Mutex<Pool>,
-) {
-    if streams.len() == 0 {
+fn recycle_chunks(chunks: &mut [ReplayChunk], pool: &Mutex<Pool>) {
+    if chunks.is_empty() {
         return;
     }
-    let kept_local = TLS_WORDS.try_with(|c| {
+    let mut spill = false;
+    for chunk in &mut *chunks {
+        recycle_record_buffer(&mut chunk.records);
+        spill |= chunk.records.capacity() != 0 && chunk.records.capacity() <= 16 * CHUNK;
+    }
+    let _ = TLS_WORDS.try_with(|c| {
         let mut local = c.borrow_mut();
-        while local.len() < TLS_WORDS_MAX {
-            let Some(s) = streams.next() else { break };
-            if s.capacity() <= 16 * CHUNK {
+        for chunk in &mut *chunks {
+            if local.len() >= TLS_WORDS_MAX {
+                spill = true;
+                break;
+            }
+            let s = &mut chunk.words;
+            if s.capacity() != 0 && s.capacity() <= 16 * CHUNK {
                 s.clear();
                 local.push(std::mem::take(s));
             }
         }
     });
-    if kept_local.is_ok() && streams.len() != 0 {
-        let mut words = held(pool);
-        // Leave rejected buffers in the iterator to be freed after unlocking.
-        for s in streams {
-            words.keep(s);
+    if spill {
+        let mut shared = held(pool);
+        // Rejected arrays and owned uploads drop after releasing the lock.
+        for chunk in chunks {
+            if chunk.words.capacity() != 0 {
+                shared.keep(&mut chunk.words);
+            }
+            shared.keep_records(&mut chunk.records);
         }
     }
 }
@@ -1515,13 +1553,22 @@ fn largest_first() -> bool {
     })
 }
 
+type BatchRanks = crate::host::FastMap<*const Recording, usize>;
+
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 fn promote_pending(
     pending: &mut [Arc<Recording>],
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
-) -> (Option<Arc<Recording>>, usize) {
+) -> (Option<Arc<Recording>>, usize, BatchRanks) {
+    // A single recording needs neither a rank table nor a queue rebuild.
+    if let [only] = pending {
+        let mut ready = held(queue);
+        let first = ready.queue.iter().position(|r| Arc::ptr_eq(r, only) && !r.done())
+            .and_then(|i| ready.queue.remove(i));
+        return (first, 0, BatchRanks::default());
+    }
     if by_size && pending.len() > 1 {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(r.remaining_work()));
     }
@@ -1549,7 +1596,7 @@ fn promote_pending(
         ready.queue.push_front(r);
     }
     let wake = remaining.min(ready.idle);
-    (first, wake)
+    (first, wake, ranks)
 }
 
 /// The lists of ours for the title lists of a submission, in order, each
@@ -1572,8 +1619,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut slots = smallvec::SmallVec::<[Option<Arc<Recording>>; 8]>::with_capacity(lists.len());
+    let mut pending = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
@@ -1630,14 +1677,15 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         };
         // Claim the first (largest) queued recording and leave the rest at the
         // front of `READY` for workers, waking any idle workers immediately.
-        let (first, wake) = promote_pending(&mut pending, &READY, by_size);
+        let (first, wake, ranks) = promote_pending(&mut pending, &READY, by_size);
         wake_workers(wake);
         if let Some(rec) = first {
             run_inline(rec);
         }
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
-        let batch: crate::host::FastSet<_> = pending.iter().map(Arc::as_ptr).collect();
+        // Reuse the promotion index on retries. Pending owns every incomplete
+        // recording, and the original slots keep completed keys alive.
         let mut check_ready = true;
         loop {
             pending.retain(|recording| !recording.done());
@@ -1648,7 +1696,12 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 let claimed = {
                     let mut ready = held(&READY);
                     let index = ready.queue.iter().position(|recording| {
-                        batch.contains(&Arc::as_ptr(recording)) && !recording.done()
+                        let member = if pending.len() == 1 {
+                            Arc::ptr_eq(recording, &pending[0])
+                        } else {
+                            ranks.contains_key(&Arc::as_ptr(recording))
+                        };
+                        member && !recording.done()
                     });
                     index.and_then(|index| ready.queue.remove(index))
                 };
@@ -2425,7 +2478,7 @@ mod scheduler_tests {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
             });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake, _) = promote_pending(&mut pending, &queue, by_size);
             let first = first.unwrap();
             assert_eq!(wake, 2);
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };
