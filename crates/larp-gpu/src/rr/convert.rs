@@ -27,6 +27,7 @@ const GROUP: u32 = 8;
 pub(super) struct Kinds {
     pub oct24: bool,
     pub rough_channel: u32,
+    pub rough_in_normals: bool,
     pub gloss: bool,
     pub specular: u32,
 }
@@ -35,6 +36,7 @@ impl Kinds {
     pub(super) fn of(map: &Map) -> Kinds {
         Kinds {
             oct24: map.normals_kind == Normals::Oct24,
+            rough_in_normals: map.roughness_slot() == map.normals,
             rough_channel: if map.roughness == Roughness::Packed { 3 } else { 0 },
             gloss: matches!(map.roughness, Roughness::Gloss(_)),
             specular: match map.specular_kind {
@@ -47,9 +49,10 @@ impl Kinds {
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define ROUGH_IN_NORMALS {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
             u32::from(self.oct24),
             self.rough_channel,
+            u32::from(self.rough_in_normals),
             u32::from(self.gloss),
             self.specular,
             UNWRITTEN
@@ -125,12 +128,28 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        // Preserve the texel mapping for odd sizes. The common half-size
+        // guide needs only a shift instead of two integer divisions.
+        uint2 extent = uint2(width, height);
+        uint2 pos;
+        [branch] if (all(hit_size * 2u == extent)) {
+            pos = id.xy >> 1u;
+        } else {
+            pos = min(id.xy * hit_size / extent, hit_size - 1u);
+        }
+        // Keep invalid distances out of temporal history when narrowing to R16F.
+        float hit = hit_in[pos];
+        hit_out[id.xy] = isnan(hit) ? 0.0 : clamp(hit, -65504.0, 65504.0);
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
+#if ROUGH_IN_NORMALS
+    // The title packs gloss and oct24 in the same RGBA texel.
+    float roughness = saturate(normal_texel[ROUGH_CHANNEL]);
+#else
     float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+#endif
 #if GLOSS
     roughness = 1.0 - roughness;
 #endif
@@ -147,7 +166,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         float reflected = gloss * saturate(strength * 8.0) * highlight;
         reactive_out[id.xy] = max(bright, isfinite(reflected) ? 0.30 * reflected : 0.0);
     }
-    if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
+#if OCT24
+    // Alpha holds the upper eight bits of the packed normal.
+    bool empty_normal = !any(normal_texel);
+#else
+    bool empty_normal = !any(normal_texel.rgb);
+#endif
+    if (empty_normal && !any(albedo) && !any(specular)) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
