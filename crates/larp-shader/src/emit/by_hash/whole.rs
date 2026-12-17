@@ -2,6 +2,10 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
+    // LarpCity 38d35b8a: CS_Visibility uses two shared counter results.
+    // Both halves must observe the same lane order for both allocations.
+    (0x369cbe906ea72764, Rule::LanePairs),
+
     // CS_ShadowRenderTiledMiscCB (8 x 16 threads: one 16 x 16-pixel tile of checkerboarded
     // local-light shadows per group, two console waves). Its stripped form (deep
     // `without_skips`, the two host waves exchanging) translates but stands on an RTX 5070 Ti

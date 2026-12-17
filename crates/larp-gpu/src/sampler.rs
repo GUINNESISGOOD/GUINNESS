@@ -78,6 +78,12 @@ impl Fields {
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
+    // LarpCity 5467467f. Combine both console fields before the automatic
+    // upscaler policy, which only supplies compensation still missing.
+    let primary = if f(11).is_nan() { 0.0 } else { f(11) };
+    let secondary = f(12);
+    let sum = if secondary == 0.0 || secondary.is_nan() { primary } else { primary + secondary };
+    let bias = if sum.is_nan() { 0.0 } else { sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX) };
     Fields {
         mag: words[1],
         min: words[2],
@@ -86,7 +92,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias,
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],

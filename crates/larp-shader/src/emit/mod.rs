@@ -1079,6 +1079,21 @@ fn emit_forms(
             return local.map(|(shader, _)| shader);
         }
     }
+    // A split shader can compile successfully while its two LDS counters
+    // race. Try the paired form first for the known single-wave route.
+    let pair_first = by_hash::current_hash() == 0x369cbe906ea72764
+        && native.wave64
+        && matches!(&native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+        && host_uses_wave32();
+    if pair_first {
+        if let Ok((shader, wave)) = lane_pairs(c, native, p)
+            && wave != Some(64)
+        {
+            return Ok(shader);
+        }
+        lower::take_live_quads();
+        eprintln!("CS_Visibility: lane pairing unavailable, using the normal translation path");
+    }
     let original = emit_program(c, native, p, st, io, res);
     let original_needs = lower::take_needs();
     // A console wave64 compute program on a host of 32-lane waves that
@@ -1098,7 +1113,7 @@ fn emit_forms(
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
+        if !pair_first && by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);
@@ -1586,9 +1601,8 @@ fn corner_index_mask() -> u32 {
 /// `n + 32` of a console wave: a host wave of 32 holds all 64, and a ballot, a reduction, a
 /// first-lane read is the console wave's without anything crossing between host waves.
 ///
-/// For a thread group of whole console waves that uses no group memory (the console waves of
-/// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// Group memory is safe only when the entire group fits one paired wave.
+/// Multi-wave groups must have independent waves.
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
