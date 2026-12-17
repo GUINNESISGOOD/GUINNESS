@@ -1,5 +1,10 @@
 # Guinness Launcher
 
+## 0.5.0
+
+- Bring the 0.4.2 beta and 0.5.0 release candidate improvements to the stable channel.
+- Carry forward RC 2 rendering, streaming and command scheduling with the Guinness launcher update feed.
+
 ## 0.5.0-rc.2
 
 - Keep depth-copy descriptors valid until GPU completion and correct mip selection and border taps for explicit texture gathers.

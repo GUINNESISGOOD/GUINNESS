@@ -120,7 +120,7 @@ static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 /// "Guinness build", then the short hash and the build date. The F9 panel
 /// is 30 columns, so the date there uses a two-digit year.
-static BUILD_TITLE: &str = "Guinness v0.5.0-rc.2";
+static BUILD_TITLE: &str = "Guinness v0.5.0";
 static BUILD_DETAIL: Mutex<String> = Mutex::new(String::new());
 
 /// Remembers the label drawn on F9 and written at the top of a run's log.

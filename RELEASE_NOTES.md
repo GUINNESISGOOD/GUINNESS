@@ -1,8 +1,21 @@
-# Guinness 0.5.0 RC 2
+# Guinness 0.5.0
 
-This release candidate is available through the launcher's opt-in **Beta** channel. The stable channel is unchanged.
+Guinness 0.5.0 is available on the stable channel. This build carries forward RC 2 rendering and the corrected Guinness update feed. Existing settings are preserved.
 
-## Changes since RC 1
+## Changes since 0.4.1
+
+### Streaming and memory
+
+- Retry unresolved texture views and prevent incomplete mip chains from entering the cache or being copied to new generations.
+- Limit idle mip retention during streaming bursts and adapt it to available system RAM and GPU memory.
+- Reclaim idle upload arenas, read buffers and CPU snapshots under memory pressure.
+- Report idle mip usage and RAM pressure in the five-second memory summary.
+
+### Rendering and command recording
+
+- Reduce redundant fence waits and pipeline binds. Request geometry pipelines earlier and batch copy preparation.
+- Reuse upload and planning storage and keep GPU buffer snapshots ordered with scoped barriers.
+- Enhance coherent mid-contrast details in the existing DLSS RCAS pass while retaining HDR highlight bounds and noise damping.
 
 ### Textures and visibility
 
@@ -26,7 +39,7 @@ This release candidate is available through the launcher's opt-in **Beta** chann
 
 ### Scope and validation
 
-No changes to resolution, draw distance, sharpening controls, frame generation settings or VRAM targets. The shader translator changed, so the first run may rebuild cached shaders.
+Resolution, draw distance, sharpening controls, frame generation settings and VRAM targets remain unchanged. The shader translator changed, so the first run may rebuild cached shaders.
 
 Build and packaging checks only. The effect on visible artifacts, frame pacing and memory use has not yet been verified in gameplay.
 
