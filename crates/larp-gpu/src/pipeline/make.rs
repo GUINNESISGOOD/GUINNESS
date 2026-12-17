@@ -508,7 +508,6 @@ impl Pending {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(mut made) = warmed else {
-            notify_done();
             return;
         };
         let compute = made.is_some() && is_compute;
@@ -537,15 +536,10 @@ impl Pending {
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
-            // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
-            // that increments `DONE_WAITERS` before re-checking `self.made.get()`
-            // can never miss a wakeup.
-            std::sync::atomic::fence(Ordering::SeqCst);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        notify_done();
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -569,8 +563,6 @@ impl Pending {
         // a terminal result for this PSO only. Preserve any existing answer.
         if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(self))) {
             let _ = self.made.set(None);
-            std::sync::atomic::fence(Ordering::SeqCst);
-            notify_done();
 
             // Clear any interrupted warm-only pass, blob name and sampler notes
             // before this same thread takes the next job.
@@ -769,35 +761,18 @@ static KEPT_PRELOADED: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
-/// Active waiters sleeping on [`DONE`], updated with `SeqCst` so
-/// [`notify_done`] skips locking [`DONE`] when 0 without losing a wakeup (`#4037`).
-static DONE_WAITERS: AtomicUsize = AtomicUsize::new(0);
-
-struct DoneWaiter;
-impl DoneWaiter {
-    fn enter() -> Self {
-        DONE_WAITERS.fetch_add(1, Ordering::SeqCst);
-        Self
+/// Poll only this pipeline. A published failure is terminal too.
+/// Stop after a fixed number of hints, without parking or taking a lock.
+#[inline]
+fn spin_until<T>(result: &OnceLock<T>) -> Option<&T> {
+    for _ in 0..32 {
+        if let Some(value) = result.get() {
+            return Some(value);
+        }
+        std::hint::spin_loop();
     }
+    result.get()
 }
-impl Drop for DoneWaiter {
-    fn drop(&mut self) {
-        DONE_WAITERS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-fn notify_done() {
-    if DONE_WAITERS.load(Ordering::SeqCst) != 0 {
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
-    }
-}
-
-/// Waiting allowed per title frame, over all threads.
-const WAIT_BUDGET: Duration = Duration::from_millis(500);
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
@@ -837,8 +812,7 @@ pub(super) fn unavailable_reason(p: &Pending) -> &'static str {
     }
 }
 
-/// The host pipeline if it is made (or is made within the frame's budget);
-/// queues it on first use.
+/// Queue on first use. Optional gameplay draws retry unfinished pipelines on later binds.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(made) = p.made.get() {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
@@ -856,9 +830,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         return made.as_ref();
     }
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
+    let first_request = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first_request {
         if !p.computes() {
             super::created::note_drawn(&p.key);
         }
@@ -868,37 +842,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     start(p, REQUESTED);
-    if p.foliage && !startup_active() && !p.shaders.iter().any(|shader| shader.cull) {
-        // A missing transition pipeline can remove the incoming LOD while
-        // the outgoing LOD has already faded. Give worker completion a
-        // separate bounded opportunity without compiling on the draw thread.
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        let last = FRAME.load(Ordering::Relaxed);
-        if (last == u64::MAX || frame > last)
-            && FRAME.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        {
-            until_made(p, Duration::from_millis(2));
-        }
-        return p.made.get()?.as_ref();
-    }
-    // During play, do not build a pipeline on the thread that wants to draw.
-    // Workers finish it; this frame skips the draw. One-time (lasting) pipelines
-    // and startup still wait, so hair and the sky are not lost.
-    if !startup_active() && !p.lasting() && !p.shaders.iter().any(|shader| shader.cull) {
-        // Give the worker a single short grace period for the entire frame.
-        // Never compile on the draw thread or block on optional variants.
-        if p.base.is_none() && p.made.get().is_none()
-            && (p.is_async_geometry() || p.shaders.iter().any(|s| s.stage == "mesh"))
-        {
-            static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
-            let last = LAST.load(Ordering::Relaxed);
-            if (last == u64::MAX || frame > last)
-                && LAST.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-            {
-                until_made(p, Duration::from_micros(800));
-            }
-        }
-        return p.made.get()?.as_ref();
+    // A worker already owns the request. Avoid parking the draw thread on
+    // geometry or foliage misses, including repeated binds in one frame.
+    if !startup_active() && !p.lasting() && !p.shaders.iter().any(|s| s.cull) {
+        let result = if first_request { spin_until(&p.made) } else { p.made.get() };
+        return result?.as_ref();
     }
     if p.shaders.iter().any(|shader| shader.cull) {
         wait_for(p, frame);
@@ -911,8 +859,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             wait_for(p, frame);
         }
     } else {
-        wait(p, frame);
-        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+        if let Some(made) = spin_until(&p.made) {
+            return made.as_ref();
+        }
+        // Only first-use persistent writes may consume the emergency budget.
+        // Ordinary draws retry on their next bind.
+        if p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
             wait_lasting(p, frame);
         }
     }
@@ -950,8 +902,8 @@ fn quad_variant_waits() -> bool {
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
 /// however long that takes: nothing is dropped for a pipeline that is
 /// being made. On where the title's watchdog can be fed
-/// ([`feed_watchdog_at`]: this build of the title); otherwise the frame's
-/// budget ([`wait`]) and the waits past it ([`wait_lasting`]).
+/// ([`feed_watchdog_at`]: this build of the title); otherwise use bounded polling
+/// and reserve the emergency budget for persistent writes.
 ///
 /// Two cold runs dropped the first frames of work the title
 /// sets up once and then carries from frame to frame (hair strands, the
@@ -1073,21 +1025,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else if p.made.get().is_none() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        let _waiter = DoneWaiter::enter();
-        let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
-            held = done.wait_timeout(held, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
-            if started.elapsed() >= said {
-                said *= 2;
-                tracing::warn!(
-                    s = started.elapsed().as_secs(),
-                    being_made = waiting(),
-                    shaders = ?p.shaders,
-                    "pipeline: a draw or dispatch is still waiting for it"
-                );
-            }
+        // Mandatory work waits on this PSO only, never on unrelated completions.
+        if spin_until(&p.made).is_none() {
+            let _ = p.made.wait();
         }
     }
     let waited = started.elapsed();
@@ -1278,22 +1218,6 @@ fn bump(p: &Arc<Pending>) {
     }
 }
 
-/// A draw or dispatch keeps what it would write when its pipeline is still
-/// being made:
-///
-/// - A graphics pipeline no worker has taken yet is made by the title's
-///   thread that waits for it, within the frame's wait ([`wait`]), not
-///   behind the queued ones. In one run the workers were
-///   at the compute programs a change had made new (1,757 queued), and the
-///   decoration bake's first draw (`PS_BakeDecorations`) waited
-///   its 500 ms for one of them to come free and was dropped: its pipeline
-///   was made 0.8 s after its first bind, the driver's part in 11 ms.
-///   Graphics pipelines took a driver at most 2.1 s in those runs
-///   (90% under 0.45 s); compute pipelines up to 14 s (90% under 2.6 s),
-///   and are left to the workers.
-/// - A draw or dispatch whose loss lasts ([`Pending::lasting`]) waits on
-///   past the frame's wait ([`wait_lasting`]).
-///
 /// Takes `p` from the queue for the calling thread to make, if it is queued
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
@@ -1335,7 +1259,7 @@ pub(crate) fn making_now() -> u64 {
 /// What all of a frame's waits past its budget may take ([`wait_lasting`]).
 const LASTING_FRAME: Duration = Duration::from_secs(4);
 
-/// Waits on for `p` after the frame's budget ([`wait`]) when what its draw
+/// Waits on for `p` after bounded polling when what its draw
 /// or dispatch writes would be lost for good: up to [`LASTING_FRAME`] for
 /// all of a frame's such waits together, and what is banked
 /// ([`LASTING_BANK`]), so no frame is held anywhere near the title's watchdog (about 30 s
@@ -1380,7 +1304,15 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         bump(p);
-        until_made(p, left);
+        // OnceLock::wait has no timeout. Preserve the watchdog deadline
+        // for persistent writes without spinning for seconds.
+        while p.made.get().is_none() {
+            let remaining = left.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_micros(250)));
+        }
     }
     let elapsed = started.elapsed();
     crate::sustained::pso(elapsed);
@@ -1412,24 +1344,6 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
 /// pipeline made, and those that did not; and their milliseconds.
 static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static KEPT_MS: AtomicU64 = AtomicU64::new(0);
-
-/// Waits until `p` is made or `left` has passed.
-fn until_made(p: &Pending, left: Duration) {
-    if p.made.get().is_some() {
-        return;
-    }
-    let started = Instant::now();
-    let _waiter = DoneWaiter::enter();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-}
 
 /// The key of the quad mask variant of the pipeline with `key`.
 fn quad_key(key: &str) -> String {
@@ -1850,57 +1764,6 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
 static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// Waits for `p` while frame `frame` has budget left ([`WAIT_BUDGET`]).
-///
-/// The frame's budget is one for all threads together: a thread that
-/// waits takes what is left of it and gives back what it did not use.
-/// Counted only when a wait had ended, the budget was one per thread: each
-/// of the title's five recording threads began its first wait of a frame
-/// with nothing counted yet and waited the whole half second, 2.5 s of
-/// waiting in every frame in which pipelines were being made (several runs:
-/// "2504 ms waiting for pipelines" in each such frame).
-fn wait(p: &Pending, frame: u64) {
-    let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
-    // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now).
-    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    let left = {
-        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = WAIT_BUDGET.saturating_sub(spent.1);
-        spent.1 += left;
-        left
-    };
-    if left.is_zero() {
-        return;
-    }
-    let started = Instant::now();
-    // (A graphics pipeline takes a driver well under the budget mostly;
-    // one made here can take longer, and the frame's budget is spent then.)
-    if !p.computes() && claim(p) {
-        make_here(p);
-    } else {
-        until_made(p, left);
-    }
-    let elapsed = started.elapsed();
-    crate::sustained::pso(elapsed);
-    let waited = elapsed.min(left);
-    {
-        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-        // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
-            spent.1 = spent.1.saturating_sub(left - waited);
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
-    );
-}
 
 /// Where a pipeline stands with the makers.
 const NOT_QUEUED: u8 = 0;
@@ -3021,25 +2884,10 @@ mod tests {
         let waiting = first.clone();
         let (ready, registered) = std::sync::mpsc::sync_channel(0);
         let waiter = std::thread::spawn(move || {
-            let _waiter = DoneWaiter::enter();
-            let mut guard = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
-            let deadline = Instant::now() + Duration::from_secs(5);
             ready.send(()).unwrap();
-            loop {
-                let remaining = deadline.checked_duration_since(Instant::now()).expect("waiter deadline");
-                let (next, timeout) = DONE.1.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());
-                // A late predicate check alone would pass if nobody notified us.
-                assert!(!timeout.timed_out(), "pipeline completion did not wake its waiter");
-                guard = next;
-                if waiting.made.get().is_some() {
-                    break;
-                }
-            }
-            assert!(matches!(waiting.made.get(), Some(None)));
+            assert!(waiting.made.wait().is_none());
         });
         registered.recv_timeout(Duration::from_secs(5)).unwrap();
-        // Ensure the waiter actually released the lock to sleep.
-        drop(DONE.0.lock().unwrap_or_else(|e| e.into_inner()));
         worker_makes(&first, Instant::now(), |_| {
             super::super::blobs::unless_on_disk(true, || panic!("index out of bounds in translation"));
         });
