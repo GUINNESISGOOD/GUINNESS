@@ -2,6 +2,8 @@
 
 ## 0.5.0-rc.3
 
+Use the Beta channel to upgrade from RC 1 or RC 2. A stable 0.5.0 installation requires a manual switch to RC 3.
+
 - Submit ordered command-list ranges with one final queue fence. Preserve execution boundaries and use the final completion value for deferred writes and coalesced uploads.
 - Replace global pipeline completion notifications with per-pipeline publication. Ordinary gameplay draws poll briefly on first request and check once on later binds.
 - Remove the timed foliage and geometry waits. Retain the existing early pipeline requests, mandatory culling synchronization and safeguards for persistent writes.
@@ -135,7 +137,7 @@ Selected translation, streaming and memory changes are adapted from [VODKA v0.7.
 ## 0.1.0
 
 - Fixed flickering black squares on sunlit railings, docks and foliage by preserving the shadow flags for each tile.
-- Updated the engine to the VODKA v0.7.0 foundation while retaining Whiskeyâ€™s launcher and signed updates.
+- Updated the engine to the VODKA v0.7.0 foundation while retaining Whiskey’s launcher and signed updates.
 - Kept translated shaders available on disk write failures, corrected masked pipeline fallback and expanded pipeline preloading.
 - Added a link to [Spotify Radio v2.0.1](https://github.com/alexguale0508/LARP-SpotifyRadio/releases/tag/v2.0.1) in PC Setup. This optional add-on is distributed separately.
 
