@@ -5621,8 +5621,7 @@ struct Touch {
     rt_read: bool,
     rt_write: bool,
     /// The value of its host queue's fence signalled last before its
-    /// lists: its marks (the signals behind its groups,
-    /// [`Host::send_groups`]) and its fence are above it, and no other
+    /// lists: its submission fence is above it, and no other
     /// signal of that queue lies between them ([`bracketed`]).
     from: u64,
 }
@@ -5841,10 +5840,8 @@ fn untold(t: &Touch, newest: &Touch) -> u32 {
 /// other host queue takes to a copy layout and back for a copy back that
 /// submission `t`, sent after it, does not name, which `t`'s lists may
 /// reach through a view picked from a heap: each asks the wait for all of
-/// `f`. The copy back follows `f`'s last list, behind every mark of `f`'s
-/// (the signals behind its groups, [`Host::send_groups`]), so a value wait
-/// of the title's met at a mark of `f`'s puts `t` behind `f`'s lists up to
-/// it and not behind the copy back. A texture `f` writes by the title's
+/// `f`. The submission fence covers both the writes and the copy back.
+/// A texture `f` writes by the title's
 /// commands is asked about only where the title's waits put `t` behind a
 /// mark of `f`'s (`floor`, the fence value of `f`'s queue they put it
 /// behind, [`Host::title_ordered`], above `f`'s `from`): the title orders a
@@ -7106,10 +7103,7 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
         let mut unsure = touches(&line.written, address, address + bytes);
         // (With the relay: first the writes of flights being landed, which
         // the card has run.)
-        // A write of a flight in the air counts from its own mark: the value
-        // of the flight's host queue fence signalled behind the list that
-        // holds it, which is the flight's own fence unless that list ends
-        // at the write.
+        // Grouped writes become visible at the submission fence.
         let mut flight = None;
         let writes = line.in_hand.iter().map(|(at, what, n)| (None, at, what, n)).chain(line.line.iter().filter_map(|item| match item {
             Late::Run(f) => {
@@ -10861,46 +10855,24 @@ impl Host {
         self.signal(submitted, queue)
     }
 
-    /// [`Host::send_lists`] in groups: `lists` up to each of `ends` (places
-    /// in `lists`, rising, each below its length) go to the queue with the
-    /// fence signalled behind them, then the rest as `send_lists` sends
-    /// them. The fence values behind the groups that `ends` closes, in
-    /// order, and the value behind the last. A group's signal is reached
-    /// once the card has run everything sent to the queue up to it: the
-    /// mark from which a bottom-of-pipe write at the end of its last list
-    /// counts ([`late_met`]).
+    /// Keep execution boundaries for resource decay. Publish a single fence
+    /// after the tail, even when every list was skipped.
     fn send_groups(
         &self,
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
-    ) -> windows::core::Result<(Vec<u64>, u64)> {
-        let actions = plan_group_actions(ends);
-        let mut marks = Vec::with_capacity(ends.len());
+    ) -> windows::core::Result<u64> {
         let mut start = 0;
-        for action in actions {
-            match action {
-                GroupAction::ExecuteAndSignal(a, b) => {
-                    crate::cardzones::sending(self, queue);
-                    // SAFETY: closed lists and our queue.
-                    unsafe { crate::residency::execute(&self.queues[queue], &lists[a..b]) };
-                    marks.push(self.signal(submitted, queue)?);
-                    crate::queues::marked(queue);
-                    start = b;
-                }
-                GroupAction::ReusePreviousMark => {
-                    let prev = *marks.last().expect("ReusePreviousMark follows a prior mark");
-                    marks.push(prev);
-                }
-                GroupAction::SignalEmpty => {
-                    marks.push(self.signal(submitted, queue)?);
-                    crate::queues::marked(queue);
-                }
-            }
+        for (a, b) in group_ranges(ends) {
+            crate::cardzones::sending(self, queue);
+            // SAFETY: closed lists in their original queue order.
+            unsafe { crate::residency::execute(&self.queues[queue], &lists[a..b]) };
+            crate::queues::marked(queue);
+            start = b;
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
-        Ok((marks, last))
+        self.send_lists(submitted, queue, &lists[start..])
     }
 
     /// Whether host queue `of` still has work signalled above `floor` that
@@ -11807,9 +11779,7 @@ impl Host {
             } else {
                 list.finish_pending_close();
             }
-            // A list that ends at a bottom-of-pipe value write a queue may
-            // wait for ends a group: the fence is signalled behind it, and
-            // the write counts from there, not from the end of the flight.
+            // Preserve execution order at writes, with one completion fence.
             if write_mark {
                 ends.push(lists.len());
             }
@@ -11952,7 +11922,7 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        // The first graphics group signals after the prepended helper lists.
+        // Coalesced helper lists share the graphics submission fence.
         let defer_sends_signal = if prelude_sends.as_ref().is_some_and(|prelude| !prelude.is_empty()) {
             self.sends_made.swap(false, Ordering::Relaxed)
         } else {
@@ -12003,14 +11973,10 @@ impl Host {
         };
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
-            // The sends that ride with the lists get a signal of their own
-            // behind them where the compute queue's lists are to wait for
-            // them (`crate::queues::dep_sched`): what `sends_at` then
-            // names, and no list of the title's with it.
+            // Keep the prelude execution boundary without an extra fence.
             let cut_wanted = defer_sends_signal
                 && crate::queues::dep_sched()
                 && submitted[crate::queues::COMPUTE] > 0;
-            let mut sends_cut = false;
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -12033,7 +11999,6 @@ impl Host {
                 // title's that ends right there shares the signal.)
                 if let Some(at) = crate::queues::sends_boundary(cut_wanted, sends, lists.len()) {
                     ends.insert(0, at);
-                    sends_cut = true;
                 }
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them copies,
@@ -12055,7 +12020,7 @@ impl Host {
             ends.clear();
             SUBMIT_ENDS.set(ends);
             crate::submitzones::to(crate::submitzones::Place::After);
-            let (mut marks, fence) = match signalled {
+            let fence = match signalled {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
@@ -12063,18 +12028,11 @@ impl Host {
                 prelude.finish(self);
             }
             if defer_sends_signal {
-                let mark = marks.first().copied().unwrap_or(fence);
-                self.sends_at.store(mark, Ordering::Release);
-            }
-            // The signal behind the sends is no mark of the title's lists:
-            // those are counted from the first group of theirs.
-            if sends_cut {
-                marks.remove(0);
+                self.sends_at.store(fence, Ordering::Release);
             }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs = Vec::new();
             let mut writes = Vec::new();
-            let mut group = 0;
             for list in runs {
                 if list.has_dirty(DIRTY_CARD_CLOSED) {
                     for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -12100,10 +12058,8 @@ impl Host {
                     let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
                     Some((at, at.saturating_add(span)))
                 }));
-                // Each write counts from the signal behind its list's group.
-                let mark = marks.get(group).copied().unwrap_or(fence);
-                writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
-                group += usize::from(deferred.ends_at_write);
+                // No earlier fence value is published for intermediate writes.
+                writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, fence)));
             }
             let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
             SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
@@ -18695,32 +18651,12 @@ fn new_tail_list_if_needed<T>(has_copybacks: bool, make: impl FnOnce() -> T) -> 
     (!has_copybacks).then(make)
 }
 
-/// Action for one group boundary in [`Host::send_groups`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum GroupAction {
-    /// Submit `lists[start..end]` and signal a fresh fence value.
-    ExecuteAndSignal(usize, usize),
-    /// No lists ran since the previous group boundary: reuse its fence mark.
-    ReusePreviousMark,
-    /// Leading empty boundary before any list ran: signal the queue as-is.
-    SignalEmpty,
-}
-
-/// Plans `ExecuteCommandLists` slices and fence signals for `ends`, avoiding
-/// redundant `Signal` calls when skipped no-op lists collapse adjacent write
-/// boundaries onto the same `lists` index.
-fn plan_group_actions(ends: &[usize]) -> impl Iterator<Item = GroupAction> + '_ {
+/// Skip empty ranges without losing boundaries between real executions.
+fn group_ranges(ends: &[usize]) -> impl Iterator<Item = (usize, usize)> + '_ {
     let mut start = 0;
-    ends.iter().enumerate().map(move |(group, &end)| {
-        if start != end {
-            let action = GroupAction::ExecuteAndSignal(start, end);
-            start = end;
-            action
-        } else if group != 0 {
-            GroupAction::ReusePreviousMark
-        } else {
-            GroupAction::SignalEmpty
-        }
+    ends.iter().copied().filter_map(move |end| {
+        let from = std::mem::replace(&mut start, end);
+        (from != end).then_some((from, end))
     })
 }
 
@@ -18928,27 +18864,10 @@ mod group_plan_tests {
     }
 
     #[test]
-    fn skipped_noop_lists_collapse_duplicate_write_marks_and_preserve_leading_signal() {
-        // Two write-ending lists separated by skipped no-op lists collapse to one signal.
-        assert_eq!(
-            plan_group_actions(&[2, 2, 5, 5]).collect::<Vec<_>>(),
-            vec![
-                GroupAction::ExecuteAndSignal(0, 2),
-                GroupAction::ReusePreviousMark,
-                GroupAction::ExecuteAndSignal(2, 5),
-                GroupAction::ReusePreviousMark,
-            ]
-        );
-        // Leading write on an empty list still signals once; a second empty one reuses it.
-        assert_eq!(
-            plan_group_actions(&[0, 0, 3]).collect::<Vec<_>>(),
-            vec![
-                GroupAction::SignalEmpty,
-                GroupAction::ReusePreviousMark,
-                GroupAction::ExecuteAndSignal(0, 3),
-            ]
-        );
-        assert!(plan_group_actions(&[]).next().is_none());
+    fn empty_boundaries_do_not_issue_commands() {
+        assert_eq!(group_ranges(&[2, 2, 5, 5]).collect::<Vec<_>>(), [(0, 2), (2, 5)]);
+        assert_eq!(group_ranges(&[0, 0, 3]).collect::<Vec<_>>(), [(0, 3)]);
+        assert!(group_ranges(&[]).next().is_none());
     }
 }
 
@@ -19395,54 +19314,21 @@ mod prelude_sends_tests {
         assert!(ends.is_empty());
     }
 
-    /// How a submission goes to the queue once its sends are cut off
-    /// (`crate::queues::sends_boundary`): the signals made, each with the
-    /// lists sent before it, the marks of the title's groups (the first
-    /// mark, the sends', taken away), and what follows the last signal.
-    fn cut_plan(sends: usize, mut ends: Vec<usize>, lists: usize) -> (Vec<(usize, usize)>, Vec<usize>, usize) {
-        use super::{GroupAction, plan_group_actions};
-        ends.retain(|&end| end < lists);
-        let cut = crate::queues::sends_boundary(true, sends, lists);
-        if let Some(at) = cut {
-            ends.insert(0, at);
-        }
-        // As `Host::send_groups` walks it: a signal's number is its mark.
-        let (mut signals, mut marks, mut start) = (Vec::new(), Vec::new(), 0);
-        for action in plan_group_actions(&ends) {
-            match action {
-                GroupAction::ExecuteAndSignal(a, b) => {
-                    signals.push((a, b));
-                    marks.push(signals.len());
-                    start = b;
-                }
-                GroupAction::ReusePreviousMark => marks.push(*marks.last().unwrap()),
-                GroupAction::SignalEmpty => {
-                    signals.push((start, start));
-                    marks.push(signals.len());
-                }
-            }
-        }
-        if cut.is_some() {
-            assert_eq!(marks.remove(0), 1, "the sends' signal is the first");
-        }
-        (signals, marks, start)
-    }
-
     #[test]
-    fn cut_off_sends_get_the_first_signal_and_leave_the_title_marks_as_they_were() {
-        // Two sends ahead of five title lists with no group: the sends,
-        // their signal, then the rest behind the submission's own.
-        assert_eq!(cut_plan(2, vec![], 7), (vec![(0, 2)], vec![], 2));
-        // A title group ending behind its second list (place 4 with the
-        // sends ahead): its mark is the second signal, as it was the first.
-        assert_eq!(cut_plan(2, vec![4], 7), (vec![(0, 2), (2, 4)], vec![2], 4));
-        // A title group that ends before any title list (a leading empty
-        // boundary) shares the sends' signal.
-        assert_eq!(cut_plan(2, vec![2, 5], 7), (vec![(0, 2), (2, 5)], vec![1, 2], 5));
-        // Nothing behind the sends: no cut, the submission's signal is theirs.
-        assert_eq!(cut_plan(3, vec![], 3), (vec![], vec![], 0));
-        // No sends: as before.
-        assert_eq!(cut_plan(0, vec![2], 5), (vec![(0, 2)], vec![1], 2));
+    fn prelude_cuts_preserve_execution_ranges() {
+        let plan = |sends, mut ends: Vec<usize>, lists| {
+            ends.retain(|&end| end < lists);
+            if let Some(at) = crate::queues::sends_boundary(true, sends, lists) {
+                ends.insert(0, at);
+            }
+            ends.push(lists);
+            super::group_ranges(&ends).collect::<Vec<_>>()
+        };
+        assert_eq!(plan(2, vec![], 7), [(0, 2), (2, 7)]);
+        assert_eq!(plan(2, vec![4], 7), [(0, 2), (2, 4), (4, 7)]);
+        assert_eq!(plan(2, vec![2, 5], 7), [(0, 2), (2, 5), (5, 7)]);
+        assert_eq!(plan(3, vec![], 3), [(0, 3)]);
+        assert_eq!(plan(0, vec![2], 5), [(0, 2), (2, 5)]);
     }
 }
 
