@@ -144,6 +144,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
+    // Keep invalid G-buffer values out of the half-precision history guides.
+    normal_texel = all(isfinite(normal_texel)) ? normal_texel : 0.0;
+    albedo = all(isfinite(albedo)) ? saturate(albedo) : 0.0;
+    specular = all(isfinite(specular)) ? saturate(specular) : 0.0;
 #if ROUGH_IN_NORMALS
     // The title packs gloss and oct24 in the same RGBA texel.
     float roughness = saturate(normal_texel[ROUGH_CHANNEL]);
@@ -157,14 +161,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         float3 c = color_in[id.xy].rgb;
         float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
         float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        // Reflections can travel independently of surface velocity. Limit
-        // history rejection on ordinary highlights to avoid sparkling.
-        float bright = saturate((luma - 4.0) / 12.0) * 0.85;
-        float gloss = 1.0 - smoothstep(0.10, 0.45, roughness);
-        float strength = max(specular.r, max(specular.g, specular.b));
-        float highlight = smoothstep(0.2, 1.5, luma);
-        float reflected = gloss * saturate(strength * 8.0) * highlight;
-        reactive_out[id.xy] = max(bright, isfinite(reflected) ? 0.30 * reflected : 0.0);
+        // Brightness alone cannot distinguish a moving reflection from a
+        // stationary polished surface. Avoid rejecting ordinary specular
+        // history in the synthetic mask; leave native masks unchanged.
+        reactive_out[id.xy] = smoothstep(4.0, 16.0, luma) * 0.60;
     }
 #if OCT24
     // Alpha holds the upper eight bits of the packed normal.

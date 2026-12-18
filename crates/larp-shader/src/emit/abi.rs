@@ -546,10 +546,14 @@ pub(crate) fn promote_samplers() -> bool {
     *ON.get_or_init(|| super::lower::env_switch_on("LARP_PROMOTE_SAMPLERS"))
 }
 
-/// `LARP_PROMOTE_TABLE_UAVS` (default on).
+/// `LARP_PROMOTE_TABLE_UAVS` (opt-in).
 pub(crate) fn promote_table_uavs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::lower::env_switch_on("LARP_PROMOTE_TABLE_UAVS"))
+    *ON.get_or_init(|| {
+        std::env::var("LARP_PROMOTE_TABLE_UAVS")
+            .ok()
+            .is_some_and(|value| super::lower::env_switch_value(Some(&value)))
+    })
 }
 
 /// `LARP_BUNDLE_TABLE_SRVS`: unset, `1` or `overflow`: [`Bundle::Overflow`];

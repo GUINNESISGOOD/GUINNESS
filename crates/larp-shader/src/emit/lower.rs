@@ -12029,7 +12029,9 @@ impl<'a> Lower<'a> {
         static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
         let mode = MODE.get_or_init(|| {
             let Ok(raw) = std::env::var("LARP_PROMOTE_TABLE_SRVS") else {
-                return Mode::All;
+                // Texture promotions consume transient shader-visible slots.
+                // Keep raw-buffer promotion without allocating texture copies.
+                return Mode::RawOnly;
             };
             let s = raw.trim();
             if s.is_empty() || s == "1" || s.eq_ignore_ascii_case("all") {
