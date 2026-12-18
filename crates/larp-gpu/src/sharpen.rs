@@ -276,7 +276,12 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float coherence = saturate(slope * invSpan);
     float band = smoothstep(0.018, 0.085, spanL) * (1.0 - smoothstep(0.20, 0.48, spanL));
     float detail = band * coherence * coherence;
-    float localStrength = s + 0.65 * s * (1.0 - s) * detail;
+    // Limit sharpening across strong silhouettes and isolated one-pixel
+    // impulses. Keep coherent, mid-contrast material detail sharp.
+    float silhouette = smoothstep(0.20, 0.48, spanL) * coherence;
+    float impulse = saturate((1.0 - coherence) * (1.0 - nz) * 2.0);
+    float localStrength = (s + 0.85 * s * (1.0 - s) * detail)
+        * (1.0 - 0.35 * max(silhouette, impulse));
 
     // RCAS limit: 0.25 - 1/16 = 0.1875.
     float lobe = max(-0.1875, min(max3(lobeRGB), 0.0)) * localStrength * nz;
