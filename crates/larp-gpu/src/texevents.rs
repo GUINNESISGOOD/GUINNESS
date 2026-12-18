@@ -218,6 +218,7 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
         total = total.next_multiple_of(PLACEMENT);
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
         let mut rows = vec![0u32; count as usize];
+        let mut row_bytes = vec![0u64; count as usize];
         let mut bytes = 0;
         // SAFETY: outputs for `count` subresources.
         unsafe {
@@ -228,18 +229,21 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
                 0,
                 Some(footprints.as_mut_ptr()),
                 Some(rows.as_mut_ptr()),
-                None,
+                Some(row_bytes.as_mut_ptr()),
                 Some(&mut bytes),
             );
         }
-        for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
-            footprint.Offset += total;
+        if bytes == 0 || bytes == u64::MAX {
+            return None;
+        }
+        for (i, ((mut footprint, rows), row_bytes)) in footprints.into_iter().zip(rows).zip(row_bytes).enumerate() {
+            footprint.Offset = footprint.Offset.checked_add(total)?;
             let sub = start + i as u32;
             let (mip, slice) = if three_d { (sub, 0) } else { (sub % mips, sub / mips) };
-            parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows });
+            parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows, row_bytes });
             subs.push(sub);
         }
-        total += bytes;
+        total = total.checked_add(bytes)?;
     }
     Some(Footprints { parts, subresources: subs, total })
 }
@@ -4018,7 +4022,7 @@ fn feed_made(
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
-            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
+            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, f.total, &f.parts) {
                 add(NOT_DETILED, 1);
                 if host.fed() {
                     add(EVENT_LOST, 1);

@@ -544,21 +544,47 @@ pub(crate) struct Part {
     pub(crate) slice: u32,
     pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     pub(crate) rows: u32,
+    pub(crate) row_bytes: u64,
 }
 
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
 /// (said once).
-pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+pub(crate) fn detile_into(
+    layout: &larp_formats::texture::Layout,
+    tiled: &[u8],
+    data: *mut u8,
+    upload_bytes: u64,
+    parts: &[Part],
+) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
     for p in parts {
         let f = p.footprint.Footprint;
-        let pitch = f.RowPitch as usize;
-        let len = pitch * p.rows as usize * f.Depth as usize;
-        // SAFETY: the caller's upload memory holds every part's footprint.
-        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
-        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
+        let pitch = u64::from(f.RowPitch);
+        let rows = u64::from(p.rows);
+        let depth_pitch = pitch * rows;
+        // GetCopyableFootprints can omit padding after the final row.
+        // Match the allocated range even when that row is narrower than its pitch.
+        let bytes = depth_pitch.checked_mul(u64::from(f.Depth))
+            .and_then(|padded| padded.checked_sub(pitch))
+            .and_then(|prefix| prefix.checked_add(p.row_bytes));
+        let Some(bytes) = bytes.filter(|&bytes| {
+            rows != 0 && f.Depth != 0 && p.row_bytes != 0 && p.row_bytes <= pitch
+                && bytes <= isize::MAX as u64
+                && p.footprint.Offset <= upload_bytes
+                && bytes <= upload_bytes - p.footprint.Offset
+        }) else {
+            once!(mip = p.mip, slice = p.slice, rows, pitch, row_bytes = p.row_bytes, upload_bytes,
+                "texture upload footprint exceeds its mapped range");
+            return false;
+        };
+        // SAFETY: the caller holds this mapped upload cut. The checked
+        // footprint lies entirely within it and excludes trailing padding.
+        let linear = unsafe {
+            std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), bytes as usize)
+        };
+        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch as usize, depth_pitch as usize) {
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
             return false;
         }
