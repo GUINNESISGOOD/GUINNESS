@@ -1,5 +1,13 @@
 # Guinness Launcher
 
+## 0.6.0-beta.1
+
+- Release empty fixed-tile and general VRAM heaps after an idle grace period, including before the card runs short of memory.
+- Keep fewer released texture mips when the local memory budget has little headroom. Live textures and their requested mip levels are preserved.
+- Reduce idle CPU read and snapshot buffer ceilings from 192 MiB combined to 72 MiB.
+- Move existing pipeline requests forward without queuing a duplicate.
+- Increase sharpening on coherent mid-contrast detail and reduce it at high-contrast edges and isolated pixels in the DLSS RCAS pass.
+
 ## 0.5.0-rc.3
 
 Use the Beta channel to upgrade from RC 1 or RC 2. A stable 0.5.0 installation requires a manual switch to RC 3.
