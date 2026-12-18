@@ -1213,8 +1213,13 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 fn bump(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
+        // Move the existing request without holding an extra Arc until a
+        // worker reaches the old queue position.
+        if let Some(index) = queue.requested.iter().position(|entry| Arc::ptr_eq(entry, p))
+            && let Some(entry) = queue.requested.remove(index)
+        {
+            queue.requested.push_front(entry);
+        }
     }
 }
 
