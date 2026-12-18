@@ -1752,19 +1752,21 @@ fn detile(
     }
     // Each piece's footprint in the upload memory, from its start.
     let mut parts = Vec::with_capacity(pieces.len());
-    let mut total = 0u64;
+    let mut level_footprint = None;
     for &(level, slice) in &pieces {
         let Some(sub) = subresource(shape, hosted, level, slice) else {
             d.misplaced = true;
             continue;
         };
-        let Some((mut f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
+        // Pieces are in mip order. Array layers of one mip and plane have
+        // identical footprints; only their destination subresource differs.
+        if !matches!(level_footprint, Some((cached, _)) if cached == level) {
+            level_footprint = Some((level, footprint(hosted.desc(), sub)));
+        }
+        let Some((_, Some((f, rows, row_bytes, n)))) = level_footprint else {
             d.misplaced = true;
             continue;
         };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
         parts.push((level, slice, sub, f, rows, row_bytes, n));
     }
     if parts.is_empty() {
@@ -1802,7 +1804,7 @@ fn detile(
     if cpu_parts.is_empty() {
         return d;
     }
-    total = 0;
+    let mut total = 0u64;
     for p in &mut cpu_parts {
         total = total.next_multiple_of(PLACEMENT);
         p.3.Offset = total;
@@ -1822,9 +1824,11 @@ fn detile(
             cpu_parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
-            .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+            .map(|&&(mip, _, _, footprint, rows, row_bytes, _)| crate::texture::Part {
+                mip: mip - shift, slice: in_layout, footprint, rows, row_bytes,
+            })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(&r, bytes, data, total, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -2228,7 +2232,7 @@ impl Store {
             let warm = (f.budget.saturating_sub(f.used) / 16).min(64 << 20);
             self.limit = self.limit.min(warm + slack / 8);
             if crate::host::tight_ram() {
-                self.limit = self.limit.min(kept_limit(f.target(), None) / 4);
+                self.limit = self.limit.min(32 << 20);
             }
         }
         if crate::cardmem::low_reserve() && cap.is_none() {

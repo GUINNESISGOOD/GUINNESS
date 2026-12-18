@@ -2078,7 +2078,7 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(available);
+        let idle_ms = if crate::host::tight_ram() { 1_000 } else { crate::host::ram_idle_ms(available) };
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {

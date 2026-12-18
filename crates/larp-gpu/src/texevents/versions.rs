@@ -59,7 +59,7 @@ impl Prepared {
             }
         }
         let f = late.shape.footprints.get()?.as_ref()?;
-        crate::texture::detile_into(&late.shape.layout, tiled, next.cut.2, &f.parts).then_some(next)
+        crate::texture::detile_into(&late.shape.layout, tiled, next.cut.2, f.total, &f.parts).then_some(next)
     }
 
     // Called under host submission ordering, never worker completion
@@ -78,7 +78,7 @@ impl Prepared {
             }
             // This shape and byte sequence already detiled successfully.
             // An intervening event changed the destination, so replay it.
-            if !crate::texture::detile_into(&late.shape.layout, &old.tiled, self.cut.2, &f.parts) {
+            if !crate::texture::detile_into(&late.shape.layout, &old.tiled, self.cut.2, f.total, &f.parts) {
                 crate::host::fail(format_args!("failed to restore an earlier placed texture version"));
             }
             REPAIRED.fetch_add(1, Relaxed);

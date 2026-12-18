@@ -263,7 +263,7 @@ pub(crate) fn second() {
     if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
         return;
     }
-    let pressure = crate::host::host().and_then(|h| h.video_memory())
+    let pressure = crate::host::tight_ram() || crate::host::host().and_then(|h| h.video_memory())
         .is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3);
     PRESSURE.store(pressure, Ordering::Relaxed);
     if !crate::perf_flags::upload_heap_retain() {
@@ -494,7 +494,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if !h.empty() {
             return;
         }
-        if kind.on_card() || retain {
+        if kind != Kind::Upload || retain {
             h.empty_since = Some(crate::host::now_ms());
         }
         if retain && pool.heaps.iter().flatten().filter(|h| h.empty()).count() <= UPLOAD_LIMIT {
@@ -522,14 +522,14 @@ fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
     empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
 }
 
-/// Releases cold, fully empty DEFAULT heaps after their grace period.
+/// Releases cold, fully empty GPU and mapped heaps after their grace period.
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
-pub(crate) fn trim_idle_card_spare() {
+pub(crate) fn trim_idle_spares() {
     let now = crate::host::now_ms();
     let released = {
         let mut pools = pools();
-        [Kind::Card, Kind::CardTilesFixed].map(|kind| {
+        [Kind::Card, Kind::CardTilesFixed, Kind::Shared, Kind::ReadBack].map(|kind| {
             let heap = pools[kind as usize].heaps.iter_mut()
                 .find(|h| h.as_ref().is_some_and(|h| h.empty() && spare_idle(h.empty_since, now)))
                 .and_then(Option::take);

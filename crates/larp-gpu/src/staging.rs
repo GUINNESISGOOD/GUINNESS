@@ -34,7 +34,7 @@ const ARENA: u64 = 16 << 20;
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
 const MAX_IDLE_ARENAS: usize = 4;
-const IDLE_MS: u64 = 5_000;
+const IDLE_MS: u64 = 2_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -100,7 +100,7 @@ impl<B> Staging<B> {
     /// been idle for the full timeout. Drop returned buffers outside the lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
         let tight = crate::host::tight_ram();
-        let keep = if crate::cardmem::under_pressure() { 0 } else if tight { 1 } else { MAX_IDLE_ARENAS };
+        let keep = if tight || crate::cardmem::under_pressure() { 0 } else { MAX_IDLE_ARENAS };
         let mut idle = 0usize;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
