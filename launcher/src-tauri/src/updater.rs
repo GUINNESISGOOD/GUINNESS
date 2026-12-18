@@ -266,34 +266,23 @@ fn guinness_check(beta: bool) -> Result<UpdateInfo> {
         source: "GitHub".into(),
         signed_digest: None,
     };
-    let client = match http_client(Duration::from_secs(5)) {
-        Ok(client) => client,
-        Err(error) => {
-            eprintln!("update: {error:#}");
-            return Ok(none);
-        }
-    };
+    let client = http_client(Duration::from_secs(5))?;
     let endpoint = if beta { "releases?per_page=50" } else { "releases/latest" };
-    let response = match client
+    let response = client
         .get(format!("https://api.github.com/repos/{GUINNESS_REPO}/{endpoint}"))
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
+        .context("Could not contact GitHub for Guinness updates")?;
+    if response.headers().get("x-ratelimit-remaining").is_some_and(|left| left == "0")
+        && matches!(response.status().as_u16(), 403 | 429)
     {
-        Ok(response) if response.status().is_success() => response,
-        Ok(response) => {
-            eprintln!("update: GitHub returned HTTP {}", response.status());
-            return Ok(none);
-        }
-        Err(error) => {
-            eprintln!("update: {error}");
-            return Ok(none);
-        }
-    };
-    let mut body = String::new();
-    if response.take(2_097_153).read_to_string(&mut body).is_err() {
-        return Ok(none);
+        anyhow::bail!("GitHub update checks are rate limited. Try again after the rate limit resets.");
     }
+    let response = response.error_for_status().context("GitHub update check failed")?;
+    let mut body = String::new();
+    response.take(2_097_153).read_to_string(&mut body)
+        .context("Could not read the GitHub release response")?;
     let release = if beta {
         let releases: Vec<GitHubRelease> = serde_json::from_str(&body)?;
         let selected = releases.into_iter().filter_map(|release| {

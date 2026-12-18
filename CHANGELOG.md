@@ -2,6 +2,7 @@
 
 ## 0.5.0
 
+- Show a GitHub update check error when the request fails or the anonymous API limit is reached.
 - Bring the 0.4.2 beta and 0.5.0 release candidate improvements to the stable channel.
 - Carry forward RC 2 rendering, streaming and command scheduling with the Guinness launcher update feed.
 

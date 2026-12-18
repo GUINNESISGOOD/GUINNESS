@@ -4,6 +4,10 @@ Guinness 0.5.0 is available on the stable channel. This build carries forward RC
 
 ## Changes since 0.4.1
 
+### Launcher
+
+- Show a GitHub update check error when the request fails or the anonymous API limit is reached.
+
 ### Streaming and memory
 
 - Retry unresolved texture views and prevent incomplete mip chains from entering the cache or being copied to new generations.
