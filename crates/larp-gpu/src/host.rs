@@ -981,7 +981,7 @@ fn sweep() {
         crate::shadow::trim_snapshots();
     }
     crate::shadow::let_go_idle();
-    crate::heaps::trim_idle_card_spare();
+    crate::heaps::trim_idle_spares();
     crate::detile_gpu::trim_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -1961,7 +1961,6 @@ static HITCH_US: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic
 static LAST_FRAME_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static WINDOW_HITCH_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static WINDOW_CAUSE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static ON_BASE_FPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) fn last_frame_us() -> u32 {
     LAST_FRAME_US.load(std::sync::atomic::Ordering::Relaxed)
@@ -2026,19 +2025,6 @@ pub fn pace_line() -> String {
     PACE_LINE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// `tell` is called about once a second with the base present rate.
-pub fn on_base_fps(tell: fn(f64)) {
-    ON_BASE_FPS.store(tell as usize, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn on_base_fps_now() -> Option<fn(f64)> {
-    let p = ON_BASE_FPS.load(std::sync::atomic::Ordering::Relaxed);
-    if p == 0 {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute(p) })
-    }
-}
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -15905,16 +15891,12 @@ impl Meter {
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
-        if let Some(tell) = on_base_fps_now() {
-            tell(fps);
-        }
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
-        // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
-            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
-        });
+        let cpu = SUBMISSION_US[0].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+        // This bucket is also sampled by the overlay between reports.
+        SUBMISSION_US[1].swap(0, Ordering::Relaxed);
         let prep = PREPARING.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         let back = COPY_BACK.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         if thresh != 0 {

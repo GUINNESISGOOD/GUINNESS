@@ -917,6 +917,7 @@ pub(crate) fn unavailable_reason(this: This) -> &'static str {
 }
 
 /// Key and mesh-shader hash for a skipped draw. Empty when `this` is not a pipeline.
+#[cfg(not(feature = "diagnostics"))]
 pub(crate) fn mesh_skip_label(this: This) -> String {
     if this.is_null() || unsafe { (*this).table() } != FUNCTIONS.0.as_ptr() {
         return "key none mesh -".to_owned();

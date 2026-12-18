@@ -503,7 +503,7 @@ pub fn load(path: PathBuf) {
         o.running = o.wanted;
         ours(o.def.target, o.written());
     }
-    larp_gpu::on_base_fps(note_base_fps);
+    refresh_pace_line();
     let set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())
@@ -863,15 +863,10 @@ fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
         .and_then(Opt::written)
 }
 
-/// Object and streaming distance the menu asked for, and the live one the
-/// target frame rate may lower toward 1.0.
-static DRAW_DISTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000); // 1.0f32
-static ASKED_DRAW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+/// Object and streaming distance as configured by the launcher.
+static DRAW_DISTANCE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static TARGET_FPS: AtomicU32 = AtomicU32::new(55);
-static FAR_SHADOW_ASKED: AtomicU32 = AtomicU32::new(1);
 static FAR_SHADOW_EVERY: AtomicU32 = AtomicU32::new(1);
-static PACE_LOW: AtomicU32 = AtomicU32::new(0);
-static PACE_HIGH: AtomicU32 = AtomicU32::new(0);
 
 pub fn draw_distance() -> f32 {
     f32::from_bits(DRAW_DISTANCE.load(std::sync::atomic::Ordering::Relaxed)).clamp(1.0, 2.0)
@@ -879,15 +874,13 @@ pub fn draw_distance() -> f32 {
 
 fn set_draw_distance(scale: f64) {
     let scale = (scale as f32).clamp(1.0, 2.0);
-    let bits = scale.to_bits();
-    let prev = ASKED_DRAW.swap(bits, std::sync::atomic::Ordering::Relaxed);
-    if prev != bits {
-        DRAW_DISTANCE.store(bits, std::sync::atomic::Ordering::Relaxed);
-    }
+    DRAW_DISTANCE.store(scale.to_bits(), Ordering::Relaxed);
+    refresh_pace_line();
 }
 
 pub fn set_target_fps(fps: u32) {
-    TARGET_FPS.store(fps, std::sync::atomic::Ordering::Relaxed);
+    TARGET_FPS.store(fps, Ordering::Relaxed);
+    refresh_pace_line();
 }
 
 pub fn target_fps() -> u32 {
@@ -900,53 +893,21 @@ pub fn set_far_shadow_asked(every: u32) {
         4 => 4,
         _ => 1,
     };
-    let prev = FAR_SHADOW_ASKED.swap(every, std::sync::atomic::Ordering::Relaxed);
-    if prev != every {
-        FAR_SHADOW_EVERY.store(every, std::sync::atomic::Ordering::Relaxed);
-    }
+    FAR_SHADOW_EVERY.store(every, Ordering::Relaxed);
+    refresh_pace_line();
 }
 
 pub fn far_shadow_every() -> u32 {
     FAR_SHADOW_EVERY.load(std::sync::atomic::Ordering::Relaxed).clamp(1, 4)
 }
 
-/// One second of the base frame rate. Steps far draw distance, then far
-/// shadow updates, when the rate stays under the target.
-pub fn note_base_fps(fps: f64) {
-    let target = target_fps();
-    if target == 0 || !fps.is_finite() {
-        PACE_LOW.store(0, Ordering::Relaxed);
-        PACE_HIGH.store(0, Ordering::Relaxed);
-        larp_gpu::set_pace_line(pace_line());
-        return;
-    }
-    let pressed = larp_gpu::cardmem::pressure_level() >= 1;
-    let _ = (pressed, fps, target);
-    larp_gpu::set_pace_line(pace_line());
-}
-
-fn step_pace(up: bool) {
-    let asked = f32::from_bits(ASKED_DRAW.load(Ordering::Relaxed)).clamp(1.0, 2.0);
-    let live = draw_distance();
-    if up {
-        if live + 0.02 < asked {
-            let next = (live + 0.05).min(asked);
-            DRAW_DISTANCE.store(next.to_bits(), Ordering::Relaxed);
-        }
-    } else if live > 1.02 {
-        let next = (live - 0.05).max(1.0);
-        DRAW_DISTANCE.store(next.to_bits(), Ordering::Relaxed);
-    }
-    larp_gpu::set_pace_line(pace_line());
-}
-
-pub fn pace_line() -> String {
-    format!(
+fn refresh_pace_line() {
+    larp_gpu::set_pace_line(format!(
         "target {} fps, draw {:.2}, far shadows 1/{}",
         target_fps(),
         draw_distance(),
         far_shadow_every()
-    )
+    ));
 }
 
 /// Limit long motion trails and keep water lighting and waves at high or better.

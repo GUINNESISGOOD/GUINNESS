@@ -93,29 +93,19 @@ fn allocator_flags() -> u32 {
     u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
 }
 
-// Larger blocks amortize driver heap creation, but each size pool can
-// retain an empty block and compaction waits for three top blocks of slack.
-// The choice lasts for the run. Allow for a 10-12 GiB launch budget falling
-// below 10 GiB while streaming (#871), even with ample room at startup.
+// Small blocks limit the empty space pinned by live allocations.
 const BLOCK: u64 = 16 << 20;
-const BLOCK_COMPACT: u64 = 16 << 20;
+#[cfg(test)]
 const BLOCK_STREAMING: u64 = 128 << 20;
 
-fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
+fn select_block_size(override_mb: Option<&str>) -> u64 {
     if let Some(raw) = override_mb
         && let Ok(mb) = raw.trim().parse::<u64>()
         && (8..=256).contains(&mb)
     {
         return mb << 20;
     }
-    match figures {
-        Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
-            BLOCK_COMPACT
-        }
-        // 16 MiB blocks keep an empty tail small. 64 MiB blocks left about
-        // 1.4 GB free inside heaps on a 16 GB card.
-        _ => BLOCK,
-    }
+    BLOCK
 }
 
 /// The heap size of the pools now: the allocator's base block
@@ -145,7 +135,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     // Query budget before entering `OnceLock::get_or_init` to avoid any re-entrancy
     // through `cardmem::look() -> texheap::bytes()`.
     let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
-    let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures());
+    let block = select_block_size(override_mb.as_deref());
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -446,7 +436,7 @@ mod tests {
             }
             let device = device.expect("device");
             let mut heaps = std::ptr::null_mut();
-            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps).ok().expect("allocator");
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK, allocator_flags(), &mut heaps).ok().expect("allocator");
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                 Width: 64,
@@ -494,47 +484,22 @@ mod tests {
     }
 
     #[test]
-    fn streaming_blocks_require_budget_and_headroom() {
-        const GIB: u64 = 1 << 30;
-        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
-        assert_eq!(select_block_size(None, None), BLOCK);
-        assert_eq!(select_block_size(None, card(7 * GIB, GIB)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(10 * GIB - 1, 0)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK);
-        assert_eq!(select_block_size(None, card(12 * GIB, 0)), BLOCK);
-        assert_eq!(select_block_size(None, card(12 * GIB + 1, 0)), BLOCK);
-        for (budget, expected) in [(11 * GIB, BLOCK), (16 * GIB, BLOCK)] {
-            let used = card(budget, 0).unwrap().target() - 4 * GIB;
-            assert_eq!(select_block_size(None, card(budget, used)), expected);
-            assert_eq!(select_block_size(None, card(budget, used + 1)), BLOCK_COMPACT);
-            assert_eq!(select_block_size(None, card(budget, budget + 1)), BLOCK_COMPACT);
-        }
-    }
-
-    #[test]
     fn launch_block_allows_compaction_after_a_budget_drop() {
         // #871: the budget fell to 9864 MiB with 10195 MiB in use. The
         // original 128 MiB blocks left 375 MiB just below the slack gate.
-        let launch = crate::cardmem::Figures {
-            budget: 11175 << 20,
-            system: 11175 << 20,
-            used: 1295 << 20,
-        };
-        let block = select_block_size(None, Some(launch));
-        assert_eq!(block, BLOCK);
+        let block = select_block_size(None);
         assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true));
         assert!(!compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true));
     }
 
     #[test]
-    fn explicit_block_size_takes_precedence_over_budget() {
-        let small = Some(crate::cardmem::Figures { budget: 5 << 30, used: 0, system: 16 << 30 });
-        let roomy = Some(crate::cardmem::Figures { budget: 16 << 30, used: 0, system: 16 << 30 });
-        assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
-        assert_eq!(select_block_size(Some("256"), small), 256 << 20);
-        assert_eq!(select_block_size(Some("128"), None), BLOCK_STREAMING);
-        assert_eq!(select_block_size(Some("auto"), None), BLOCK);
-        assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
-        assert_eq!(select_block_size(Some("257"), roomy), BLOCK);
+    fn explicit_block_size_takes_precedence_over_default() {
+        assert_eq!(select_block_size(None), BLOCK);
+        assert_eq!(select_block_size(Some(" 8 ")), 8 << 20);
+        assert_eq!(select_block_size(Some("256")), 256 << 20);
+        assert_eq!(select_block_size(Some("128")), BLOCK_STREAMING);
+        assert_eq!(select_block_size(Some("auto")), BLOCK);
+        assert_eq!(select_block_size(Some("7")), BLOCK);
+        assert_eq!(select_block_size(Some("257")), BLOCK);
     }
 }

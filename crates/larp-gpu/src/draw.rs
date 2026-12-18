@@ -6762,31 +6762,8 @@ impl State {
     fn mirror_sampler_used(&self, list: &HostList, used: &[UsedResource], compute: bool) {
         #[cfg(not(feature = "diagnostics"))]
         {
-            let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
-            let roots = self.roots_ref(compute);
-            for u in used {
-                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
-                    continue;
-                };
-                let handle = table + u64::from(u.table_offset_dwords) * 4;
-                let (heap, host) = match cached {
-                    Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
-                    _ => {
-                        let Some(h) = self.heap_of(handle) else { continue };
-                        let Some(hh) = h.host() else { continue };
-                        if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
-                            cached = Some((self.heaps[1], h, hh));
-                        }
-                        (h, hh)
-                    }
-                };
-                let Some(index) = heap.index(handle) else { continue };
-                if index < host.count() {
-                    host.mirror_sampler_fast(index, handle);
-                }
-            }
             let _ = list;
-            return;
+            self.mirror_sampler_tables_fast(used, compute, false);
         }
         #[cfg(feature = "diagnostics")]
         for u in used {
@@ -6804,37 +6781,8 @@ impl State {
         };
         #[cfg(not(feature = "diagnostics"))]
         {
-            let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
-            let roots = self.roots_ref(compute);
-            for u in used {
-                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
-                    continue;
-                };
-                let handle = table + u64::from(u.table_offset_dwords) * 4;
-                let (heap, host) = match cached {
-                    Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
-                    _ => {
-                        let Some(h) = self.heap_of(table) else { continue };
-                        if !h.samplers() {
-                            continue;
-                        }
-                        let Some(hh) = h.host() else { continue };
-                        if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
-                            cached = Some((self.heaps[1], h, hh));
-                        }
-                        (h, hh)
-                    }
-                };
-                if !heap.samplers() {
-                    continue;
-                }
-                let Some(index) = heap.index(handle) else { continue };
-                if index < host.count() {
-                    host.mirror_sampler_fast(index, handle);
-                }
-            }
             let _ = list;
-            return;
+            self.mirror_sampler_tables_fast(used, compute, true);
         }
         // (The plan's entries read through tables.)
         #[cfg(feature = "diagnostics")]
@@ -6844,6 +6792,42 @@ impl State {
             };
             if self.heap_of(table).is_some_and(|h| h.samplers()) && !self.past_host(u, compute) {
                 self.table_entry(list, u, compute);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    fn mirror_sampler_tables_fast(&self, used: &[UsedResource], compute: bool, require_sampler_heap: bool) {
+        let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
+        let roots = self.roots_ref(compute);
+        for u in used {
+            let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let (heap, host) = match cached {
+                Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
+                _ => {
+                    // Full table plans identify a heap by the table base.
+                    // Sampler-only plans identify it by the entry handle.
+                    let lookup = if require_sampler_heap { table } else { handle };
+                    let Some(h) = self.heap_of(lookup) else { continue };
+                    if require_sampler_heap && !h.samplers() {
+                        continue;
+                    }
+                    let Some(hh) = h.host() else { continue };
+                    if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
+                        cached = Some((self.heaps[1], h, hh));
+                    }
+                    (h, hh)
+                }
+            };
+            if require_sampler_heap && !heap.samplers() {
+                continue;
+            }
+            let Some(index) = heap.index(handle) else { continue };
+            if index < host.count() {
+                host.mirror_sampler_fast(index, handle);
             }
         }
     }
