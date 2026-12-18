@@ -888,8 +888,8 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
-const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
+/// Maximum total capacity (24 MiB) and single-buffer ceiling retained in [`POOL`].
+const SNAPSHOT_POOL_KEPT: usize = 24 << 20;
 
 fn snapshot_limit() -> usize {
     if crate::host::tight_ram() { SNAPSHOT_POOL_KEPT / 4 } else { SNAPSHOT_POOL_KEPT }
@@ -924,7 +924,7 @@ fn give_back(v: Vec<u8>) {
     let dropped = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.push(v);
-        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+        pool.sort_unstable_by_key(|v| std::cmp::Reverse(v.capacity()));
         let mut dropped = if pool.len() > 8 {
             pool.drain(8..).collect::<Vec<_>>()
         } else {

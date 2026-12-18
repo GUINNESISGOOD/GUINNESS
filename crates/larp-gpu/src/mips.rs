@@ -466,7 +466,7 @@ const POOL_MIN_SHIFT: u32 = 12;
 /// The classes, 4 KiB to 2 GiB; a larger buffer is not pooled.
 const POOL_CLASSES: usize = 20;
 /// The most bytes the pool keeps for later buffers.
-const POOL_BYTES: usize = 128 << 20;
+const POOL_BYTES: usize = 48 << 20;
 
 /// The class of a buffer of `len` bytes and its block's size; None past
 /// the largest.
@@ -2226,7 +2226,7 @@ impl Store {
             // Retain a small turn-around cache until even the DXGI reserve is gone.
             let slack = f.target().saturating_sub(f.used);
             let warm = (f.budget.saturating_sub(f.used) / 16).min(64 << 20);
-            self.limit = self.limit.max(warm).min(warm + slack / 2);
+            self.limit = self.limit.min(warm + slack / 8);
             if crate::host::tight_ram() {
                 self.limit = self.limit.min(kept_limit(f.target(), None) / 4);
             }
@@ -2250,7 +2250,7 @@ impl Store {
         // Age only released textures. A camera turn may reuse recent handles.
         // Bound optional cleanup per frame to avoid a mass retirement spike.
         if !legacy && cap.is_none() {
-            let age = if f.used > f.target() { 12 } else { 90 };
+            let age = if f.used > f.target() { 12 } else { 60 };
             while self.trim_left != 0 && self.trim_items != 0 {
                 let Some((_, name)) = self.kept.first_key_value() else { break };
                 if self.by_name.get(name).is_some_and(|s| frame.saturating_sub(s.kept_frame) < age) {
