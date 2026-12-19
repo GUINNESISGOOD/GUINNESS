@@ -1,5 +1,45 @@
 # Changelog
 
+## Guinness 0.6.0 Beta 3 (Unstable)
+
+This Windows x64 prerelease moves Guinness from its Whiskey-based codebase to [VODKA 0.8.1](https://github.com/skuza-oss/vodka/tree/da4549a766325faecbd58d7c0b830b1614d2b44b). It replaces both the runtime and launcher. Older Guinness-specific patches and UI features may differ or be absent.
+
+### Upgrading from Beta 2
+
+- Close the game first. Back up your settings and saves. The Beta 2 updater can discover the versioned Guinness ZIP and SHA-256 manifest via the beta channel.
+- For a clean installation, extract the entire ZIP into a new writable folder and open `guinness-launcher.exe`. Select your existing game files and check that the selected core is the bundled `guinness.exe`. Keep the launcher, core and shader folder together.
+- Review your graphics, controls and runtime selections after migration. Keep the existing shader cache. The new translation base may rebuild shaders or pipelines on first launch. Allow preparation to finish.
+- Beta 3 checks numbered beta releases and newer stable releases on Guinness GitHub. Installing a stable version returns to stable-only discovery. This release does not replace the stable download.
+
+### Guinness rendering changes
+
+- Ray Reconstruction now rejects non-finite albedo and specular samples and limits valid material guides to their expected range before reconstruction.
+- Invalid normal lengths use a fallback normal. Non-finite roughness uses a neutral value of 0.5.
+- The bright-pixel reactive mask now ramps smoothly between luminance 4 and 16 and peaks at 0.60 instead of 0.85. This gives reconstruction more history in bright reflections, aiming to reduce grain. Check moving highlights for trailing or ghosting.
+- These adjustments apply to Ray Reconstruction. They do not add a global blur or lower render resolution. They do not establish that the previously reported door and window artifacts are fixed.
+
+### Memory management
+
+- Idle spare GPU heaps become eligible for reclamation after 2 seconds instead of 5 under the existing pressure rules. The separate over-budget threshold remains 1 second.
+- Eligible unused upload heaps and detiling scratch arenas use a 5-second idle interval instead of 10. Existing reuse and in-flight resource protections remain in place.
+- These intervals are compared with stock VODKA 0.8.1. Actual savings depend on scene changes and allocation pressure. No fixed RAM or VRAM reduction is claimed.
+
+### Included upstream changes
+
+- Redesigned single-window launcher with profiles, graphics presets, runtime management and system health information. F9 opens the performance overlay and F10 opens in-game settings.
+- Windows launcher startup isolates system DLL loading from adjacent game mod proxies. Auto resolution with ultrawide enabled respects the native display mode.
+- Updated reflection and lighting translation, including NVIDIA Wave32 exchange handling, sun-shadow atlas sampling, distant light profiles and tiled-resource synchronization.
+- The new base includes batched retirement of unmapped placed textures, smaller geometry allocations under tight budgets and improved ray-tracing resource lifetime handling.
+- Updated shader replacements include a separate NVIDIA Blackwell compute variant. The package contains 183 shader and metadata files, with the launcher fingerprint matched to this build.
+
+### Packaging and verification
+
+- The launcher verifies version-specific Guinness archives against SHA256SUMS.txt. Upstream release mirrors cannot supply Guinness release metadata.
+- Windows release builds only. No gameplay, visual regression tests or performance benchmarks were run for this prerelease. FPS, frame pacing, image quality and memory usage still need in-game confirmation.
+- Source and upstream notices are included in the repository. See the bundled changelog for the upstream history and attribution.
+
+## Upstream VODKA history
+
 ## 0.8.1 - Launcher startup crash fix with mod proxies and native Ultrawide Auto resolution
 
 **Upgrade from v0.8.0.** Keep your shader cache. Zero shader or runtime changes (all 25,904 verified programs and existing driver pipelines stay 100% warm).
