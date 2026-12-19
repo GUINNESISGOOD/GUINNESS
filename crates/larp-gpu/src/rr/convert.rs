@@ -132,11 +132,14 @@ void main(uint3 id : SV_DispatchThreadID) {
         float3 c = color_in[id.xy].rgb;
         float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
         float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+        reactive_out[id.xy] = smoothstep(4.0, 16.0, luma) * 0.60;
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
+    // Keep invalid material samples out of the reconstruction history.
+    albedo = all(isfinite(albedo)) ? saturate(albedo) : 0.0;
+    specular = all(isfinite(specular)) ? saturate(specular) : 0.0;
     if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
@@ -149,8 +152,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 n = normal_texel.rgb;
 #endif
     float length_squared = dot(n, n);
-    n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
-    float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+    n = isfinite(length_squared) && length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+    float roughness = rough_in[id.xy][ROUGH_CHANNEL];
+    roughness = isfinite(roughness) ? saturate(roughness) : 0.5;
 #if GLOSS
     roughness = 1.0 - roughness;
 #endif

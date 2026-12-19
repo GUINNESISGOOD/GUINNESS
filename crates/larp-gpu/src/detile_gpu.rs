@@ -62,7 +62,7 @@ struct Scratch<T> {
 // the requesting CPU worker, which already has the complete source data.
 const SCRATCH_ARENAS_MAX: usize = 4;
 const SCRATCH_ARENAS_TIGHT: usize = 3;
-const SCRATCH_IDLE_MS: u64 = 10_000;
+const SCRATCH_IDLE_MS: u64 = 5_000;
 
 struct ScratchPool<T> {
     arenas: Vec<Arc<Scratch<T>>>,
