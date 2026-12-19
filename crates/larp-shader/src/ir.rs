@@ -199,13 +199,11 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             exit: Exit::End,
         })
         .collect();
-    let mut instructions = list.into_iter().zip(flows).enumerate().peekable();
-    let mut b = 0;
-    while let Some((n, (machine, flow))) = instructions.next() {
-        while leaders.get(b + 1).is_some_and(|&offset| offset <= machine.offset) {
-            b += 1;
-        }
-        let next = instructions.peek().map(|(_, (machine, _))| machine.offset);
+    let next_offsets: Vec<Option<usize>> = (0..list.len())
+        .map(|i| list.get(i + 1).map(|n| n.offset))
+        .collect();
+    for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
+        let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
         let name = machine.name().ok_or(ShaderError::Unsupported {
             offset: machine.offset,
             what: "unknown opcode",
@@ -220,7 +218,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             (*to, *from) = (parked[k].1, parked[k].2);
         }
         let fallthrough = || block_at(next.ok_or(isa(machine.offset, "falls off the code"))?);
-        let ends = flow != Flow::Next || next.is_none() || next == leaders.get(b + 1).copied();
+        let ends = flow != Flow::Next || next.is_none_or(|n| leaders.binary_search(&n).is_ok());
         if ends {
             blocks[b].exit = match flow {
                 Flow::Next => Exit::Jump(fallthrough()?),
@@ -488,6 +486,7 @@ fn unspill(
         .collect();
     let mut webs = site_webs(&candidates, &parks, &partner, &graph);
     // A code of its own for every parked lane that has none yet, from the codes `left` has free.
+    // Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
     let single_codes = |mut left: [bool; 256]| -> Option<Vec<((u8, u32), u8)>> {
         let mut out = Vec::new();
         for &slot in slots.iter().filter(|&&s| !codes.iter().any(|c| c.0 == s)) {
@@ -626,13 +625,10 @@ struct BlockGraph {
 
 impl BlockGraph {
     fn new(list: &[gfx10::Instruction], leaders: &[usize], flows: &[Flow]) -> Self {
-        let mut block = 0;
-        let block_of: Vec<usize> = list.iter().map(|inst| {
-            while leaders.get(block + 1).is_some_and(|&offset| offset <= inst.offset) {
-                block += 1;
-            }
-            block
-        }).collect();
+        let block_of: Vec<usize> = list
+            .iter()
+            .map(|i| leaders.partition_point(|&l| l <= i.offset) - 1)
+            .collect();
         let mut succ = vec![Vec::new(); leaders.len()];
         let block_at = |offset: usize| leaders.binary_search(&offset).ok();
         for (i, flow) in flows.iter().enumerate() {
@@ -660,25 +656,15 @@ impl BlockGraph {
 fn reach_blocks(graph: &BlockGraph, last_save: &[Option<u64>], entry: u64) -> Vec<u64> {
     let mut reach = vec![0u64; graph.succ.len()];
     reach[0] = entry;
-    let mut pending = std::collections::VecDeque::new();
-    let mut queued = vec![false; graph.succ.len()];
-    for (block, save) in last_save.iter().enumerate() {
-        // Local saves generate a fixed output even when no input has reached
-        // the block. Seed those separately from the program entry.
-        if block == 0 || save.is_some() {
-            pending.push_back(block);
-            queued[block] = true;
-        }
-    }
-    while let Some(block) = pending.pop_front() {
-        queued[block] = false;
-        let output = last_save[block].unwrap_or(reach[block]);
-        for &successor in &graph.succ[block] {
-            let previous = reach[successor];
-            reach[successor] |= output;
-            if reach[successor] != previous && last_save[successor].is_none() && !queued[successor] {
-                queued[successor] = true;
-                pending.push_back(successor);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (b, succ) in graph.succ.iter().enumerate() {
+            let out = last_save[b].unwrap_or(reach[b]);
+            for &s in succ {
+                let seen = reach[s];
+                reach[s] |= out;
+                changed |= reach[s] != seen;
             }
         }
     }
@@ -1127,11 +1113,9 @@ pub(crate) fn stall_guard_off() -> bool {
 }
 
 pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    let before = STALL_GUARD_OFF.replace(true);
-    let wide = STILL_WIDE.replace(false);
-    let r = f();
-    STALL_GUARD_OFF.set(before);
-    (r, STILL_WIDE.replace(wide))
+    crate::with_translation_setting(&STALL_GUARD_OFF, true, || {
+        crate::with_translation_setting(&STILL_WIDE, false, || (f(), STILL_WIDE.get()))
+    })
 }
 
 pub(crate) fn note_still_wide() {
@@ -1148,18 +1132,12 @@ pub(crate) fn loops_open() -> bool {
 
 /// Runs `f` with [`loops_open`] for the program being translated on this thread.
 pub(crate) fn with_loops_open<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = LOOPS_OPEN.replace(on);
-    let r = f();
-    LOOPS_OPEN.set(before);
-    r
+    crate::with_translation_setting(&LOOPS_OPEN, on, f)
 }
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+    crate::with_translation_setting(&GONE, on, f)
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
@@ -1438,60 +1416,46 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // Values something reads, directly or through joins. A scalar operation none of whose
     // results is read reads nothing either (the compiler restores EXEC from a saved mask
     // and overwrites it at once where two branches end together).
-    enum Inputs<'a> {
-        Registers(&'a [(Reg, Value)]),
-        Phi(&'a [Value]),
-    }
-    let mut live = std::collections::HashSet::new();
-    let mut demanded = Vec::new();
-    let mut definitions = std::collections::HashMap::<Value, usize>::new();
-    let mut dependencies = Vec::<(Inputs<'_>, Option<usize>)>::new();
-    let mut define = |value, inputs| {
-        let next = definitions.insert(value, dependencies.len());
-        dependencies.push((inputs, next));
+    let mut live: std::collections::HashSet<Value> = Default::default();
+    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
+        let name = inst.name();
+        matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
+            && !(name.starts_with("s_setpc")
+                || name.starts_with("s_swappc")
+                || name.starts_with("s_call")
+                || name.starts_with("s_rfe")
+                || name.starts_with("s_movrel")
+                || name.starts_with("s_subvector"))
+            && inst.writes.iter().all(|w| !live.contains(&w.1))
     };
     for block in &p.blocks {
         for inst in &block.insts {
-            let name = inst.name();
-            if matches!(name, "s_mov_b32" | "s_mov_b64")
+            if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
                 && inst.reads.len() == inst.writes.len()
                 && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
             {
                 copy.extend(inst.writes.iter().zip(&inst.reads).map(|(w, r)| (w.1, r.1)));
             }
-            let removable = matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
-                && !["s_setpc", "s_swappc", "s_call", "s_rfe", "s_movrel", "s_subvector"]
-                    .iter().any(|prefix| name.starts_with(prefix));
-            if removable {
-                for &(_, value) in &inst.writes {
-                    define(value, Inputs::Registers(&inst.reads));
-                }
-            } else {
-                for &(_, value) in &inst.reads {
-                    if live.insert(value) {
-                        demanded.push(value);
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &p.blocks {
+            for inst in &block.insts {
+                if !idle(inst, &live) {
+                    for r in &inst.reads {
+                        changed |= live.insert(r.1);
                     }
                 }
             }
-        }
-        for phi in &block.phis {
-            define(phi.value, Inputs::Phi(&phi.args));
-        }
-    }
-    while let Some(value) = demanded.pop() {
-        let mut next = definitions.get(&value).copied();
-        while let Some(index) = next {
-            let (inputs, previous) = &dependencies[index];
-            let mut request = |value| {
-                if live.insert(value) {
-                    demanded.push(value);
+            for phi in &block.phis {
+                if live.contains(&phi.value) {
+                    for &a in &phi.args {
+                        changed |= live.insert(a);
+                    }
                 }
-            };
-            match inputs {
-                Inputs::Registers(registers) => registers.iter().for_each(|&(_, value)| request(value)),
-                Inputs::Phi(args) => args.iter().copied().for_each(request),
             }
-            next = *previous;
         }
     }
     if deep {
@@ -2129,34 +2093,23 @@ fn liveness(blocks: &[Block], order: &[usize]) -> (Vec<RegSet>, Vec<RegSet>) {
     }
     let mut live_in = vec![empty; blocks.len()];
     let mut live_out = vec![empty; blocks.len()];
-    let mut pending = std::collections::VecDeque::from_iter(order.iter().rev().copied());
-    let mut queued = vec![false; blocks.len()];
-    let mut reachable = vec![false; blocks.len()];
-    for &block in order {
-        reachable[block] = true;
-        queued[block] = true;
-    }
-    while let Some(block) = pending.pop_front() {
-        queued[block] = false;
-        let mut out = empty;
-        for successor in blocks[block].exit.successors() {
-            for (dst, src) in out.iter_mut().zip(&live_in[successor]) {
-                *dst |= src;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in order.iter().rev() {
+            let mut out = empty;
+            for s in blocks[b].exit.successors() {
+                for (o, i) in out.iter_mut().zip(&live_in[s]) {
+                    *o |= i;
+                }
             }
-        }
-        live_out[block] = out;
-        let mut input = empty;
-        for word in 0..input.len() {
-            input[word] = uses[block][word] | out[word] & !defs[block][word];
-        }
-        if input == live_in[block] {
-            continue;
-        }
-        live_in[block] = input;
-        for &predecessor in &blocks[block].preds {
-            if reachable[predecessor] && !queued[predecessor] {
-                queued[predecessor] = true;
-                pending.push_back(predecessor);
+            let mut inn = empty;
+            for w in 0..inn.len() {
+                inn[w] = uses[b][w] | out[w] & !defs[b][w];
+            }
+            if inn != live_in[b] || out != live_out[b] {
+                (live_in[b], live_out[b]) = (inn, out);
+                changed = true;
             }
         }
     }
@@ -2619,3 +2572,53 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
 
 #[cfg(test)]
 mod tests;
+
+// Adapted from hodenbaer's #1505 at bbc4959765855a2c1938f800e5d4c37eae6aa3af.
+#[cfg(all(test, panic = "unwind"))]
+mod worker_unwind {
+    use super::*;
+    use std::panic::{catch_unwind, panic_any};
+
+    fn modes() -> [bool; 4] {
+        [stall_guard_off(), STILL_WIDE.get(), loops_open(), gone_on()]
+    }
+
+    #[test]
+    fn failed_retry_restores_all_four_worker_flags() {
+        assert_eq!(modes(), [false; 4]);
+        let failed = catch_unwind(|| {
+            without_stall_guard(|| {
+                note_still_wide();
+                with_loops_open(true, || with_gone(true, || panic_any(modes())))
+            })
+        })
+        .unwrap_err();
+        assert_eq!(failed.downcast_ref(), Some(&[true; 4]));
+        assert_eq!(modes(), [false; 4]);
+    }
+
+    #[test]
+    fn nested_retry_preserves_the_outer_result_and_reports_its_own_width() {
+        let result = without_stall_guard(|| {
+            note_still_wide();
+            with_loops_open(true, || {
+                with_gone(true, || {
+                    let failed = catch_unwind(|| {
+                        without_stall_guard(|| {
+                            with_loops_open(false, || with_gone(false, || panic_any(modes())))
+                        })
+                    })
+                    .unwrap_err();
+                    assert_eq!(failed.downcast_ref(), Some(&[true, false, false, false]));
+                    assert_eq!(modes(), [true; 4]);
+                    let retry = without_stall_guard(|| 42);
+                    assert_eq!(retry, (42, false));
+                    assert_eq!(modes(), [true; 4]);
+                    retry.0
+                })
+            })
+        });
+        assert_eq!(result, (42, true));
+        assert_eq!(modes(), [false; 4]);
+    }
+}

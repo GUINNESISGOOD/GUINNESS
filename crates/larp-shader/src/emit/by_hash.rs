@@ -5,8 +5,8 @@
 //!
 //! Three kinds of rule, each with the key available where it is consulted:
 //!
-//! - Replaced code ([`CODE`]): a stretch of the program's GFX10 code is swapped for other
-//!   GFX10 code before the program is decoded (a program may have several such stretches),
+//! - Replaced code ([`CODE`], [`SUN_TILE_PACK`], [`WATER_TAPS`]): a stretch of the program's GFX10 code is
+//!   swapped for other GFX10 code before decoding (a program may have several such stretches),
 //!   on a host of 32-lane waves or on every host as the rule says ([`replace_code`],
 //!   consulted from [`crate::native::NativeProgram::patched_code`], which every translation
 //!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
@@ -57,81 +57,116 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
-/// `LARP_FOG_TILE_BOUNDS` (on unless `=0`).
-const FOG_TILE_BOUNDS: &[Code] = include!("by_hash/fog_tile_bounds.rs");
-const FOG_TILE_GUARD: &[u32] = include!("by_hash/fog_tile_guard.rs");
-
-fn fog_tile_bounds() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LARP_FOG_TILE_BOUNDS")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")))
-}
-
-/// Programs whose `v_mad_f32`/`v_mac_f32` also stay unfused with `LARP_SHADOW_SPLIT_MATH`.
-const TILED_SHADOWS: &[u64] = &[
-    0x9991e29feaa26e3e, 0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, 0x191ecaed66eea3b1,
-    0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348, 0xfa0bd10a35bfef3c,
-    0xab5455fc6abb804f, 0x31d703207b51549a, 0x1d44a723bdebbf27, 0x65de113e23fa4fdd,
-    0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7, 0x240cb516c1af0bc3, 0xb4b0427232707598,
-    0xabd7a22106898c66, 0xd7db57731ada919b, 0x804b342cb4b9d1e9,
-];
-
-pub(super) fn tiled_shadow() -> bool {
-    TILED_SHADOWS.contains(&current_hash())
-}
-
+// Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1, GPL-3.0), sun tiles in 2f03a2df10503cef.
+// s20 holds the OR reduction read at 0xbe8. Keep its low nibble before the load at
+// 0x1334 replaces s20. Nothing else uses s9 before the pack. s8 comes from s21 & 15
+// or 2 via readfirstlane, so shifting and adding cannot carry between fields.
+// Neither SCC result is read before the next shift at 0x1390. s46 feeds v23..v26
+// for image_store at 0x13e4. Whether that view saturates to a byte is unverified.
 const SUN_TILE_PACK: &[Code] = &[
-    // 2f03a2df10503cef packs material flags for each 16x16 sun-shadow tile.
-    // The low field (s8) is already ANDed with 15 or set to 2. The OR
-    // reduction in s20 can also carry bit 5. Shifting it into R8_UINT
-    // saturates the whole byte to 255 on this path, falsely setting bit 1
-    // (skip shadow classification). Narrow the upper field too. The
-    // fields are disjoint so (s9 << 4) + s8 is exactly the packed byte.
-    // Both SCC results are dead before the next scalar shift at 0x1390.
     Code {
         len: 7424,
         fnv: 0x7c6d_ae8c_1b0c_607b,
-        every_host: true,
         from: 0x1330,
         to: 0x1334,
         words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+        every_host: true,
     },
     Code {
         len: 7424,
         fnv: 0x7c6d_ae8c_1b0c_607b,
-        every_host: true,
         from: 0x1354,
         to: 0x1358,
         words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+        every_host: true,
     },
 ];
 
+// Only the matching program's feed_code digest depends on this switch.
 fn sun_tile_pack() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LARP_SUN_TILE_PACK")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")))
+    *ON.get_or_init(|| sun_tile_requested(std::env::var("LARP_SUN_TILE_PACK").ok().as_deref()))
+}
+
+fn sun_tile_requested(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+// Private A/B for CS_TemporalResolve2_Water, adapted from PoolBoyVI's VODKA #1285.
+// The 3x3 temporal search uses all four projected taps even when only store zero
+// survives. Reuse the existing s96 (half = 1, full = 0). As in #1285, the
+// v_nop at 0x114 can set SCC before 0x118 replaces it. The next writer after
+// the loop index is at 0x1e0, before its reader at 0x1e8. Preserve s74 and
+// the loop back-edge. This experiment leaves the one/four-store split intact.
+const WATER_TAPS: &[Code] = &[
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x114,
+        to: 0x118,
+        every_host: true,
+        words: &[0x8F59_8160], // s_lshl_b32 s89, s96, 1
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x1d8,
+        to: 0x1dc,
+        every_host: true,
+        words: &[0x9302_594A], // s_mul_i32 s2, s74, s89
+    },
+];
+
+fn water_taps_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WATER_TAPS").ok().as_deref() == Some("1"))
+}
+
+fn water_tap_rules(
+    len: usize,
+    fnv: u64,
+    enabled: impl Fn() -> bool,
+) -> impl Iterator<Item = &'static Code> {
+    WATER_TAPS
+        .iter()
+        .filter(move |r| r.len == len && r.fnv == fnv && enabled())
 }
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
+/// The rules for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     code_rules_for(code.len(), code_key(code))
 }
 
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
-    CODE.iter()
-        .chain(FOG_TILE_BOUNDS.iter().filter(|_| fog_tile_bounds()))
-        .chain(SUN_TILE_PACK.iter().filter(move |r| r.fnv == fnv && sun_tile_pack()))
-        .filter(|r| r.every_host || super::host_uses_wave32())
-        .filter(move |r| r.len == len && r.fnv == fnv)
+    code_rules_with(len, fnv, sun_tile_pack)
+        .chain(water_tap_rules(len, fnv, water_taps_enabled))
 }
 
-/// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
-/// this host.
+fn code_rules_with(
+    len: usize,
+    fnv: u64,
+    sun_pack: impl Fn() -> bool,
+) -> impl Iterator<Item = &'static Code> {
+    let matches = move |r: &&Code| r.len == len && r.fnv == fnv;
+    let sun = SUN_TILE_PACK
+        .iter()
+        .filter(move |r| matches(r) && sun_pack());
+    CODE.iter()
+        .filter(matches)
+        .chain(sun)
+        .filter(|r| r.every_host || super::host_uses_wave32())
+}
+
+/// Apply the active rules to the program's GFX10 code as stored.
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
+    apply_code_rules(code, rules);
+}
+
+fn apply_code_rules(code: &mut [u8], rules: impl IntoIterator<Item = &'static Code>) {
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
@@ -274,8 +309,9 @@ pub(super) enum Rule {
     /// A console wave64 compute program on a host of 32-lane waves: before any other form
     /// for such a host, the program as the console runs it with every thread carrying two
     /// console lanes (`lane_pairs` in the parent module). A host wave then is a whole console
-    /// wave and gives the wave-wide values itself: no group barrier, no group memory but the
-    /// dword the host waves count themselves with. The entry's comment names the wave-wide
+    /// wave and gives the wave-wide values itself. A group of one wave can keep its own
+    /// group memory and barriers. Larger groups use only the dword and initial barrier
+    /// the host waves count themselves with. The entry's comment names the wave-wide
     /// values and why each half-wave's own would be wrong.
     LanePairs,
     /// A console wave64 compute program whose thread group is one console wave, on a host of
@@ -321,19 +357,19 @@ const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 
 /// Optimization profile selected for a single program by hash (`PROFILES` or
 /// `LARP_SHADER_PROFILES`), trading cross-block CSE, hoisting, and
-/// rematerialization against Ada Wave32 register pressure and occupancy.
+/// rematerialization against Wave32 register pressure and occupancy.
+/// Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) enum OptProfile {
-    /// Default heuristic: `Balanced` when `inv_handles >= 18 && peak >= 64`,
-    /// otherwise `Standard`.
+    /// Default pressure-aware heuristic (`Balanced` / `WideLoads` / `Standard`).
     #[default]
     Auto,
     /// Pure baseline: full cross-block CSE, `DOM_LOADS`, descriptor hoisting, LICM.
     Standard,
-    /// Pressure-aware relief (Exp 9B): local handles/host-table/fixed/const-int,
+    /// Pressure-aware relief: local handles/host-table/fixed/const-int,
     /// no `DOM_LOADS`, no heap-handle hoisting, capped header LICM & loop handles.
     Balanced,
-    /// Full pressure relief (Exp 9): all CSE block-local, no `DOM_LOADS`,
+    /// Full pressure relief: all CSE block-local, no `DOM_LOADS`,
     /// no `place_descriptors`, no heap-handle hoisting, no LICM.
     Aggressive,
     /// Baseline minus `place_descriptors`, `hoist_heap_handles`, and cross-block
@@ -342,16 +378,13 @@ pub(crate) enum OptProfile {
     /// Baseline minus `place_descriptors`, `hoist_heap_handles`, and LICM;
     /// keeps full cross-block pure `REUSE` and `FIXED`/`DOM_LOADS`.
     NoHoist,
-    /// Baseline + Phase 1 cross-block sinking + Phase 2 selective rematerialization
-    /// (no Phase 3 intra-block sinking, preserving ILP).
+    /// Baseline + Phase 1 cross-block sinking + Phase 2 selective rematerialization.
     RematOnly,
-    /// `Balanced` + Phase 1 cross-block sinking + Phase 2 selective rematerialization
-    /// (no Phase 3 intra-block sinking).
+    /// `Balanced` + Phase 1 cross-block sinking + Phase 2 selective rematerialization.
     BalancedRemat,
-    /// `Balanced` + Phase 1 + Phase 2 + Phase 3 intra-block sinking (Exp 10).
+    /// `Balanced` + Phase 1 + Phase 2 + Phase 3 intra-block sinking.
     BalancedSinkRemat,
-    /// `Aggressive` + Phase 1 cross-block sinking + Phase 2 selective rematerialization
-    /// (no Phase 3 intra-block sinking).
+    /// `Aggressive` + Phase 1 cross-block sinking + Phase 2 selective rematerialization.
     AggressiveRemat,
     /// `Aggressive` + Phase 1 + Phase 2 + Phase 3 intra-block sinking.
     AggressiveSinkRemat,
@@ -359,8 +392,7 @@ pub(crate) enum OptProfile {
     NoHoistRemat,
     /// `NoFixed` + Phase 1 cross-block sinking + Phase 2 selective rematerialization.
     NoFixedRemat,
-    /// `Standard` + aggressive shifted & reassociated 128-bit `Load4` raw-buffer vectorization
-    /// (for load-issue-bound shaders such as `6695d7f5e3f6d351`).
+    /// `Standard` + aggressive shifted & reassociated 128-bit `Load4` raw-buffer vectorization.
     WideLoads,
     /// `Balanced` + `wide_shifted_loads`.
     BalancedWide,
@@ -372,9 +404,7 @@ pub(crate) enum OptProfile {
     NoHoistWide,
     /// `AggressiveSinkRemat` + `wide_shifted_loads`.
     AggressiveSinkRematWide,
-    /// `Standard` CSE/LICM/dom_loads, but `place_descriptors` hoists ONLY loop
-    /// descriptors (no cap) and never hoists non-loop sibling-branch descriptors
-    /// (targeting 80-reg Ada pixel shaders).
+    /// `Standard` CSE/LICM/dom_loads, but `place_descriptors` hoists only loop descriptors.
     LoopOnlyDesc,
     /// `LoopOnlyDesc` + `wide_shifted_loads`.
     LoopOnlyDescWide,
@@ -446,6 +476,7 @@ impl OptProfile {
 const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
 
 struct EnvProfiles {
+    file_digest: Option<[u8; 32]>,
     map: std::collections::HashMap<u64, OptProfile>,
     wildcard: Option<OptProfile>,
 }
@@ -483,7 +514,7 @@ fn parse_profile_spec(spec: &str) -> EnvProfiles {
             }
         }
     }
-    EnvProfiles { map, wildcard }
+    EnvProfiles { map, wildcard, file_digest: None }
 }
 
 fn env_profiles() -> &'static EnvProfiles {
@@ -491,18 +522,29 @@ fn env_profiles() -> &'static EnvProfiles {
     ENV.get_or_init(|| {
         let Some(val) = std::env::var("LARP_SHADER_PROFILES").ok() else {
             return EnvProfiles {
+                file_digest: None,
                 map: std::collections::HashMap::new(),
                 wildcard: None,
             };
         };
         let trimmed = val.trim();
-        let text = if let Some(path) = trimmed.strip_prefix('@') {
-            std::fs::read_to_string(path).unwrap_or_default()
-        } else {
-            trimmed.to_owned()
+        let Some(path) = trimmed.strip_prefix('@') else {
+            return parse_profile_spec(trimmed);
         };
-        parse_profile_spec(&text)
+        // Hash the very same read used to select the rules, including failure.
+        let read = std::fs::read_to_string(path);
+        let mut hash = blake3::Hasher::new();
+        hash.update(&[u8::from(read.is_ok())]);
+        let text = read.unwrap_or_default();
+        hash.update(text.as_bytes());
+        let mut profiles = parse_profile_spec(&text);
+        profiles.file_digest = Some(*hash.finalize().as_bytes());
+        profiles
     })
+}
+
+pub(super) fn profile_file_digest() -> Option<[u8; 32]> {
+    env_profiles().file_digest
 }
 
 /// The resolved optimization profile for program hash `h`.
@@ -619,6 +661,37 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Programs whose samples of the console's 2D array dimension read a cube array: the code works
+/// out a face (`v_cubeid`) and adds 8 times the slice, and the title binds a cube array view
+/// (`lower`, `array_kind`). As a 2D array such a read gets nothing: the host gives a program
+/// an empty view where the bound one has another shape. What each reads: with the entries.
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
+const LOCAL_WAVE_BODY: &[(u64, usize, usize)] = include!("by_hash/local_wave_body.rs");
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+// Controls the native fallback only. The shipped replacement has its own compiled identity.
+const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
+
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+fn local_wave_body_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LOCAL_WAVE_BODY").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+fn rounded_point_samples_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_ROUNDED_POINT_SAMPLES").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+fn submerged_volume_columns_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SUBMERGED_VOLUME_COLUMNS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -640,6 +713,12 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`CUBE_ARRAYS`].
+    pub cube_array_sample: Option<usize>,
+    /// Byte range `[from, to)` where half-wave operations are sufficient.
+    pub local_wave_body: Option<(usize, usize)>,
+    pub rounded_points: bool,
+    pub submerged_volume_columns: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -660,21 +739,52 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
-        // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
-        // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
-        uint_buffer: ((classifier_uint()
-            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
-            || (h == 0x9991e29feaa26e3e && sun_classifier_uint()))
-            .then_some((4, 480)),
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h && cube_arrays_on()).map(|e| e.1),
+        local_wave_body: LOCAL_WAVE_BODY
+            .iter()
+            .find(|e| e.0 == h && super::host_uses_wave32() && local_wave_body_on())
+            .map(|e| (e.1, e.2)),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h) && rounded_point_samples_on(),
+        submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS && submerged_volume_columns_on(),
+        uint_buffer: classifier_flags(h, classifier_uint()),
     }
 }
 
-/// Whether the classifiers' packed tile flags are typed R32_UINT
-/// (`LARP_CLASSIFIER_UINT`): off unless asked, see [`lowering_of`].
-fn classifier_uint() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_CLASSIFIER_UINT").is_some())
+/// Whether the classifiers use R32_UINT for packed tile flags. Adapted from
+/// VGLALALA/vodka-rdna 6b35050 and iceboerg00/larp-amd 526e909. This loses
+/// tiled shadows on RTX 5060, so only AMD uses it by default.
+pub fn classifier_uint() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| {
+        super::lighting_override(std::env::var("LARP_CLASSIFIER_UINT").ok().as_deref())
+    });
+    asked.unwrap_or_else(super::host_is_amd)
+}
+
+fn classifier_flags(hash: u64, enabled: bool) -> Option<(u8, u32)> {
+    (enabled && matches!(hash, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
+        .then_some((4, 480))
+}
+
+#[test]
+fn amd_lighting_only_types_the_three_classifier_flag_buffers() {
+    for amd in [false, true] {
+        for (value, enabled) in [
+            (None, amd),
+            (Some("invalid"), amd),
+            (Some("0"), false),
+            (Some(" off "), false),
+            (Some("FALSE"), false),
+            (Some("1"), true),
+            (Some(" On "), true),
+        ] {
+            let uint = super::lighting_override(value).unwrap_or(amd);
+            for hash in [0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272] {
+                assert_eq!(classifier_flags(hash, uint), enabled.then_some((4, 480)));
+            }
+            assert_eq!(classifier_flags(0x9991e29feaa26e3f, uint), None);
+        }
+    }
 }
 
 thread_local! {
@@ -690,6 +800,10 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            cube_array_sample: None,
+            local_wave_body: None,
+            rounded_points: false,
+            submerged_volume_columns: false,
             uint_buffer: None,
         }) };
 }
@@ -768,20 +882,71 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
     rule_of(hash(c))
 }
 
-// Investigate packed tile words without changing either raster classifier.
-fn sun_classifier_uint() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_SUN_CLASSIFIER_UINT")
-        .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")))
-}
-
 fn rule_of(h: u64) -> Option<Rule> {
+    // The native volume fallback exchanges both halves of the 8x8 group on Wave32.
+    if h == SUBMERGED_VOLUME_COLUMNS && super::host_uses_wave32() && submerged_volume_columns_on() {
+        return Some(Rule::WaveWideMade);
+    }
     if matches!(h, 0x922e1d0ee1e19a85 | 0xbe6ce5d849d51127 | 0x2620_6188_6907_2a85)
         && !crate::paired_shadows()
     {
         return (h == 0x2620_6188_6907_2a85).then_some(Rule::WaveWide);
     }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
+}
+
+// CS_TemporalResolve2_Water. Adapted from TibixDev, iceboerg00/larp-amd #720
+// (d13781ef). The two five-tap fallback searches omit the depth-guided
+// taps' ray-ID check. These are byte offsets in this exact program.
+const WATER_RESOLVE: u64 = 0x9a33_a94e_2820_9a2f;
+const WATER_FALLBACK_LOADS: &[usize] = &[
+    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c,
+    0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
+];
+// (root table slot, dword in the table), as returned by Lower::table_place.
+const WATER_RADIANCE: (u8, u32) = (1, 13 * 8);
+const WATER_RAY_ID: (u8, u32) = (1, 6 * 8);
+// The center and all 85 guided neighbors mask bit 29 before accepting
+// radiance (first v_and_b32 at 0x5f8). The no-ray sentinel also sets it.
+pub(super) const WATER_REJECT_BIT: u32 = 1 << 29;
+
+pub(super) fn water_ray_load(hash: u64, place: Option<(u8, u32)>) -> bool {
+    hash == WATER_RESOLVE && place == Some(WATER_RAY_ID)
+}
+
+pub(super) fn water_fallback_load(hash: u64, offset: usize) -> bool {
+    hash == WATER_RESOLVE && WATER_FALLBACK_LOADS.contains(&offset)
+}
+
+/// Reuse the ray ID only if the same table already supplies its texture SRV.
+pub(super) fn water_ray_view(
+    radiance: Option<(u8, u32)>,
+    user_data: u8,
+    used: &[crate::UsedResource],
+) -> Option<(u8, u32)> {
+    (radiance == Some(WATER_RADIANCE)
+        && used.iter().any(|u| {
+            u.root == crate::RootType::Table
+                && u.kind == crate::ResourceType::Srv
+                && u.user_data == user_data
+                && (u.slot, u.table_offset_dwords) == WATER_RAY_ID
+                && u.dwords == 8
+        }))
+    .then_some(WATER_RAY_ID)
+}
+
+fn feed_water_fallback(f: &mut Feed, hash: u64) -> bool {
+    if hash != WATER_RESOLVE {
+        return false;
+    }
+    f.u64(11);
+    f.u32(WATER_REJECT_BIT);
+    for (slot, dword) in [WATER_RADIANCE, WATER_RAY_ID] {
+        f.u8(slot);
+        f.u32(dword);
+    }
+    f.list(WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
+    true
 }
 
 /// [`rules_for`] of a program no table names.
@@ -836,7 +1001,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, cube_array_sample, local_wave_body, rounded_points,
+            submerged_volume_columns, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -861,6 +1027,21 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if bounded_scalar_reads {
             f.u64(9);
         }
+        if let Some(offset) = cube_array_sample {
+            f.u64(13);
+            f.usize(offset);
+        }
+        if let Some((from, to)) = local_wave_body {
+            f.u64(14);
+            f.usize(from);
+            f.usize(to);
+        }
+        if rounded_points {
+            f.u64(15);
+        }
+        if submerged_volume_columns {
+            f.u64(16);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -871,12 +1052,13 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(6);
         any = true;
     }
+    any |= feed_water_fallback(&mut f, h);
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
-    // (tag 8) per-shader optimization profile (`PROFILES` / `LARP_SHADER_PROFILES`)
+    // (tag 12) per-shader optimization profile (`PROFILES` / `LARP_SHADER_PROFILES`)
     let prof = opt_profile_of(h);
     if prof != OptProfile::Auto {
-        f.u64(8);
+        f.u64(12);
         f.u64(prof.tag());
         any = true;
     }
@@ -884,8 +1066,19 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
 }
 
 fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
+    let mut any = feed_replacements(f, code_rules_for(len, fnv));
+    // [`LDS_BYTES`], by the same code
+    if let Some(bytes) = lds_rule(len, fnv) {
+        f.u64(10);
+        f.u32(bytes);
+        any = true;
+    }
+    any
+}
+
+fn feed_replacements(f: &mut Feed, rules: impl Iterator<Item = &'static Code>) -> bool {
     let mut any = false;
-    for rule in code_rules_for(len, fnv) {
+    for rule in rules {
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
         f.usize(*len);
@@ -894,12 +1087,6 @@ fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
         f.usize(*to);
         f.list(words, |f, &w| f.u32(w));
         f.bool(*every_host);
-        any = true;
-    }
-    // [`LDS_BYTES`], by the same code
-    if let Some(bytes) = lds_rule(len, fnv) {
-        f.u64(10);
-        f.u32(bytes);
         any = true;
     }
     any
@@ -953,45 +1140,77 @@ impl Feed {
 }
 
 #[cfg(test)]
-mod sun_tile_tests {
-    use super::SUN_TILE_PACK;
+mod reflection_tests;
+
+#[cfg(test)]
+mod sun_tile_tests;
+
+#[cfg(test)]
+mod water_fallback_tests {
+    use super::*;
+    use crate::{ResourceType, RootType, UsedResource};
 
     #[test]
-    fn packed_tile_writes_are_single_word_scalar_edits() {
-        let mut bytes = Vec::new();
-        for (patch, offset) in SUN_TILE_PACK.iter().zip([0x1330, 0x1354]) {
-            assert_eq!((patch.len, patch.fnv), (7424, 0x7c6d_ae8c_1b0c_607b));
-            assert_eq!((patch.from, patch.to, patch.words.len()), (offset, offset + 4, 1));
-            bytes.extend(patch.words[0].to_le_bytes());
+    fn only_two_five_tap_searches_are_guarded_and_keyed() {
+        let mut expected = Feed(blake3::Hasher::new());
+        expected.u64(11);
+        expected.u32(0x2000_0000);
+        for dword in [104, 48] {
+            expected.u8(1);
+            expected.u32(dword);
         }
-        bytes.extend(0xbf81_0000u32.to_le_bytes());
-        let ins = crate::gfx10::decode(&bytes).unwrap();
-        assert_eq!(ins[0].name(), Some("s_and_b32"));
-        assert_eq!(ins[1].name(), Some("s_lshl4_add_u32"));
-        assert_eq!(ins[2].name(), Some("s_endpgm"));
+        expected.usize(10);
+        for base in [0x12244, 0x1246c] {
+            for delta in [0, 0x50, 0x8c, 0xd0, 0x128] {
+                let offset = base + delta;
+                assert!(water_fallback_load(0x9a33_a94e_2820_9a2f, offset));
+                assert!(!water_fallback_load(WATER_RESOLVE ^ 1, offset));
+                expected.usize(offset);
+            }
+        }
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x112bc)); // depth-guided tap
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x127b8)); // history input
+        let mut actual = Feed(blake3::Hasher::new());
+        assert!(!feed_water_fallback(&mut actual, WATER_RESOLVE ^ 1));
+        assert!(feed_water_fallback(&mut actual, WATER_RESOLVE));
+        assert_eq!(actual.0.finalize(), expected.0.finalize());
     }
 
     #[test]
-    fn material_bits_cannot_set_unrelated_shadow_flags() {
-        let [mask, pack] = SUN_TILE_PACK else { panic!("expected two edits") };
-        // SOP2 destination and two scalar source encodings.
-        let regs = |w: u32| ((w >> 16) & 127, w & 255, (w >> 8) & 255);
-        let (dst, src, literal) = regs(mask.words[0]);
-        let (out, high, low) = regs(pack.words[0]);
-        assert_eq!((dst, src, literal), (9, 20, 128 + 15));
-        assert_eq!((out, high, low), (46, dst, 8));
-        for any in 0..=255u32 {
-            for all in 0..=15 {
-                let packed = ((any & (literal - 128)) << 4) + all;
-                assert_eq!(packed.min(255), ((any << 4) | all) & 255);
-                assert_eq!(packed & 2, all & 2);
-            }
+    fn ray_id_requires_the_matching_table_and_texture_view() {
+        let id = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 48,
+            lower_bound: 6,
+            stride: 0,
+            dwords: 8,
+            user_data: 4,
+            slot: 1,
+        };
+        let color = Some((1, 104));
+        assert!(water_ray_load(WATER_RESOLVE, Some((1, 48))));
+        assert!(!water_ray_load(WATER_RESOLVE ^ 1, Some((1, 48))));
+        for wrong in [None, Some((2, 48)), Some((1, 40)), color] {
+            assert!(!water_ray_load(WATER_RESOLVE, wrong));
+        }
+        assert_eq!(water_ray_view(color, 4, &[id]), Some((1, 48)));
+        for wrong in [None, Some((2, 104)), Some((1, 96))] {
+            assert_eq!(water_ray_view(wrong, 4, &[id]), None);
+        }
+        assert_eq!(water_ray_view(color, 4, &[]), None);
+        for wrong in [
+            UsedResource { slot: 2, ..id },
+            UsedResource { user_data: 5, ..id },
+            UsedResource { table_offset_dwords: 56, ..id },
+            UsedResource { root: RootType::Descriptor, ..id },
+            UsedResource { kind: ResourceType::Uav, ..id },
+            UsedResource { dwords: 4, ..id },
+        ] {
+            assert_eq!(water_ray_view(color, 4, &[wrong]), None);
         }
     }
 }
-
-#[cfg(test)]
-mod reflection_tests;
 
 #[cfg(test)]
 mod loops_open_tests {
@@ -1038,8 +1257,42 @@ mod loops_open_tests {
     }
 
     #[test]
+    fn cube_array_programs_reach_the_lowering() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &(h, offset) in CUBE_ARRAYS {
+            assert_eq!(lowering_of(h).cube_array_sample, cube_arrays_on().then_some(offset));
+        }
+        assert_eq!(lowering_of(0).cube_array_sample, None);
+    }
+
+    #[test]
+    fn volume_and_atlas_rules_are_hash_specific() {
+        let atlas = 0x52a8_6f2c_41d1_882b;
+        assert_eq!(lowering_of(atlas).rounded_points, rounded_point_samples_on());
+        assert!(!lowering_of(atlas ^ 1).rounded_points);
+        assert_eq!(lowering_of(SUBMERGED_VOLUME_COLUMNS).submerged_volume_columns, submerged_volume_columns_on());
+        assert!(!lowering_of(SUBMERGED_VOLUME_COLUMNS ^ 1).submerged_volume_columns);
+    }
+
+    #[test]
+    fn shadow_bodies_only_apply_on_wave32() {
+        assert_eq!(LOCAL_WAVE_BODY.len(), 3);
+        for &(h, from, to) in LOCAL_WAVE_BODY {
+            assert_eq!(rule_of(h), Some(Rule::WaveWide));
+            super::super::lower::with_forced_wave32(|| {
+                assert_eq!(lowering_of(h).local_wave_body, local_wave_body_on().then_some((from, to)));
+            });
+            super::super::lower::with_lane_pairs(|| assert_eq!(lowering_of(h).local_wave_body, None));
+        }
+        assert_eq!(lowering_of(0).local_wave_body, None);
+    }
+
+    #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 18] = [
+            ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
+            ("LOCAL_WAVE_BODY", LOCAL_WAVE_BODY.iter().map(|e| e.0).collect()),
+            ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("PROFILES", PROFILES.iter().map(|e| e.0).collect()),
@@ -1090,12 +1343,17 @@ mod tiled_shadow_tests {
             0x65de113e23fa4fdd, 0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7,
             0x240cb516c1af0bc3, 0xb4b0427232707598, 0xabd7a22106898c66,
             0xd7db57731ada919b, 0x804b342cb4b9d1e9, // existing MiscCB route
-            0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, // two #432 routes, measured faster paired
+            0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, // two #432 routes, paired by default
         ];
         for h in paired {
             assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded fallback: {h:016x}");
         }
+        assert_eq!(
+            super::rule_of(0x2620_6188_6907_2a85),
+            Some(super::Rule::LanePairs),
+            "constant-cost RT local shadow classifier paired by default"
+        );
         // The four other #432 routes, plus the translated fallback for plain Cascades.
         for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,
                   0xfa0bd10a35bfef3c, 0x191ecaed66eea3b1] {

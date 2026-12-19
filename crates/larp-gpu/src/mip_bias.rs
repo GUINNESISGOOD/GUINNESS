@@ -10,9 +10,9 @@
 //!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
 //! - a number (`-1.5`, `0.5`): that offset.
 //!
-//! Auto-soft credits an existing negative sampler bias. Other modes stack
+//! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
 //! on top of any in-game `manual_mip_bias` or title upscaler bias already
-//! written into the descriptor and the sum is clamped to the D3D12 range.
+//! written into the descriptor) and the sum is clamped to the D3D12 range.
 //! Kept as the title made them: comparison samplers, minimum and maximum
 //! reduction samplers, samplers whose LOD range is flat (no mip filter, or
 //! `min_lod >= max_lod`), and point samplers (point minification and
@@ -44,7 +44,6 @@ const MAX_OFFSET: f32 = 16.0;
 /// The scene's width over the display's width while DLSS/FSR is active, as f32
 /// bits (`0`: upscaler off or unknown). Updated by `crate::dlss` via [`set_scale`].
 static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
-static SAMPLER_OFFSET: AtomicU32 = AtomicU32::new(0);
 /// Set once the one-time histogram summary has been logged so steady-state
 /// sampler creation never touches the stats mutex.
 static SUMMARISED: AtomicBool = AtomicBool::new(false);
@@ -72,17 +71,10 @@ pub(crate) fn parse(value: &str) -> Mode {
     }
 }
 
-/// The mode configured by `LARP_MIP_BIAS`. Unset uses `auto-soft`:
-/// `log2(render width / output width)` on mip-filtered samplers while an
-/// upscaler is on. `0` or `off` leaves the title's bias. Comparison
-/// samplers (shadow maps), point samplers (UI) and samplers with a flat
-/// LOD range (many post passes) are left alone.
+/// The mode configured by `LARP_MIP_BIAS` at startup.
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var(SWITCH) {
-        Ok(v) => parse(&v),
-        Err(_) => Mode::AutoSoft,
-    })
+    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
 }
 
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
@@ -90,10 +82,7 @@ fn mode() -> Mode {
 /// upscaler is active, or `None` when off.
 pub(crate) fn set_scale(ratio: Option<f32>) {
     let bits = ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(0, f32::to_bits);
-    if RENDER_RATIO.load(Relaxed) != bits {
-        SAMPLER_OFFSET.store(offset(mode(), ratio).to_bits(), Relaxed);
-        RENDER_RATIO.store(bits, Relaxed);
-    }
+    RENDER_RATIO.store(bits, Relaxed);
 }
 
 fn render_ratio() -> Option<f32> {
@@ -144,7 +133,9 @@ enum Verdict {
 fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
     let filter = desc.Filter.0;
     let reduction = (filter >> 7) & 3;
-    let verdict = if reduction == 1 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER {
+    // D3D12 selects comparison sampling through Filter. Ordinary filters can carry
+    // an unused ComparisonFunc, including ALWAYS from CreateSamplerX.
+    let verdict = if reduction == 1 {
         Verdict::Comparison
     } else if reduction != 0 {
         Verdict::Reduction
@@ -164,13 +155,6 @@ fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verd
             Verdict::Changed
         }
     };
-    if !matches!(verdict, Verdict::Comparison | Verdict::Reduction | Verdict::Point | Verdict::FlatLod)
-        // A maximum of 16 is ignored by an ordinary trilinear filter.
-        && (desc.MaxAnisotropy < 16 || (filter & 0x15 == 0x15 && filter & 0x40 == 0))
-    {
-        desc.Filter = D3D12_FILTER_ANISOTROPIC;
-        desc.MaxAnisotropy = 16;
-    }
     (desc, verdict)
 }
 
@@ -235,22 +219,8 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     if mode == Mode::Off {
         return desc;
     }
-    let mut delta = match mode {
-        Mode::Offset(value) => offset(Mode::Offset(value), None),
-        _ => f32::from_bits(SAMPLER_OFFSET.load(Relaxed)),
-    };
-    // A title sampler can already compensate for upscaling. Apply only
-    // the missing part of the automatic negative bias on those samplers.
-    if mode == Mode::AutoSoft && delta < 0.0 {
-        // Point mip transitions jump a whole level. Respect deliberate
-        // prefiltering and restricted ranges on streaming and atlas views.
-        if desc.Filter.0 & 1 == 0 || desc.MinLOD > 0.0 || desc.MipLODBias > 0.0 {
-            delta = 0.0;
-        } else if desc.MipLODBias < 0.0 {
-            delta = (delta - desc.MipLODBias).min(0.0);
-        }
-    }
-    let (out, verdict) = apply(desc, delta);
+    let ratio = render_ratio();
+    let (out, verdict) = apply(desc, offset(mode, ratio));
     if SUMMARISED.load(Relaxed) {
         return out;
     }
@@ -258,7 +228,6 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     let first = *stats.first.get_or_insert_with(Instant::now);
     if !stats.announced {
         stats.announced = true;
-        let ratio = render_ratio();
         tracing::info!(
             "LARP_MIP_BIAS: {}; offset now {:+.3} (render/display {})",
             describe(mode),
@@ -340,6 +309,48 @@ mod tests {
         // A bias already at the end the offset pushes towards stays.
         let at_min = desc(|w| w[11] = (-16.0f32).to_bits());
         assert_eq!(apply(at_min, -1.0).1, Verdict::Same);
+    }
+
+    #[test]
+    fn normal_filters_ignore_unused_comparison_functions() {
+        // CreateSamplerX maps ALWAYS to an ordinary filter. CreateSampler
+        // can also carry an unused comparison function on a plain filter.
+        for (min, mag) in [(1, 1), (3, 3)] {
+            let plain = desc(|w| (w[1], w[2], w[16]) = (mag, min, 8));
+            assert_eq!(plain.ComparisonFunc, D3D12_COMPARISON_FUNC_ALWAYS);
+            for func in 1..=8 {
+                let mut input = plain;
+                input.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
+                for bias in [-0.5, 0.5] {
+                    let (out, verdict) = apply(input, bias);
+                    assert_eq!(verdict, Verdict::Changed);
+                    assert_eq!(
+                        out,
+                        D3D12_SAMPLER_DESC {
+                            MipLODBias: bias,
+                            ..input
+                        }
+                    );
+                }
+                assert_eq!(apply(input, 0.0).0, input);
+            }
+        }
+    }
+
+    #[test]
+    fn comparison_and_reduction_filters_always_keep_their_bias() {
+        for mode in 0..=2 {
+            let mut input = desc(|w| (w[5], w[11], w[16]) = (mode, 0.25f32.to_bits(), 4));
+            let expected = if mode == 0 {
+                Verdict::Comparison
+            } else {
+                Verdict::Reduction
+            };
+            for func in 1..=8 {
+                input.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
+                assert_eq!(apply(input, -1.0), (input, expected));
+            }
+        }
     }
 
     #[test]

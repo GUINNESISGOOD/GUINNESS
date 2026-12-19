@@ -532,15 +532,9 @@ pub(crate) fn gather(
     if !hit_off() {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((res, frame)) = noted
-            // Never pair an older reflection buffer with new surface data.
-            && frame == bound.frame
+            && fresh.contains(&frame)
             && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && {
-                // SAFETY: prepared_texture holds this resource for the list.
-                let d = unsafe { tex.GetDesc() };
-                matches!(d.Format.0, 41 | 54) && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1
-                    && d.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            }
+            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
         {
             hit_tex = Some(tex);
         }

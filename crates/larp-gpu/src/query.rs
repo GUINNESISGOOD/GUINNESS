@@ -11,7 +11,7 @@
 //! the resolving list has run (`crate::list` `resolve_queries`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUERY_HEAP, Table, This, guid};
@@ -49,7 +49,7 @@ pub(crate) struct Desc {
     nodes: u32,
 }
 
-/// A heap's answers, one per query: the answer, then a word
+/// A heap's answers, one per query: the answer, then (diagnostics) a word
 /// that is not 0 from the recording of the query's End until the list that
 /// ended it has run. Held by the heap and by every host list whose steps
 /// name them, until it is reset.
@@ -61,6 +61,7 @@ impl Answers {
     fn answer(&self, index: u32) -> usize {
         std::ptr::from_ref(&self.words[index as usize][0]) as usize
     }
+    #[cfg(feature = "diagnostics")]
     fn pending(&self, index: u32) -> &AtomicU64 {
         &self.words[index as usize][1]
     }
@@ -160,13 +161,11 @@ pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc
 /// counted by value (diagnostics).
 pub(crate) fn landed(at: usize) -> u64 {
     // SAFETY: an answer of a heap the resolving list holds.
-    let value = unsafe { &*(at as *const AtomicU64) }.load(Ordering::Acquire);
-    // SAFETY: the pending word belongs to the same live answer.
-    let pending = unsafe { &*((at + 8) as *const AtomicU64) }.load(Ordering::Acquire);
-    // A previous or partially accumulated zero cannot prove occlusion.
-    let value = if pending != 0 && value == 0 { OLD } else { value };
+    let value = unsafe { &*(at as *const AtomicU64) }.load(Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     {
+        // SAFETY: the answer's pending word follows it.
+        let pending = unsafe { &*((at + 8) as *const AtomicU64) }.load(Ordering::Relaxed);
         if pending != 0 {
             count(C_LATE, 1);
         }
@@ -212,8 +211,7 @@ impl OnList {
 
 #[derive(Default)]
 struct Queries {
-    /// Host query heaps and their mapped read-back buffers, kept over
-    /// resets.
+    /// Owned until reset, including repeated executions of one recording.
     chunks: Vec<Chunk>,
     /// Slots taken since the reset, from the first chunk's first on.
     used: u32,
@@ -234,6 +232,56 @@ struct Chunk {
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping
 // read once the list has run.
 unsafe impl Send for Chunk {}
+
+const MAX_POOLED_CHUNKS: usize = 32;
+static CHUNK_POOL: ChunkPool<Chunk> = ChunkPool::new();
+
+struct ChunkPool<T> {
+    idle: Mutex<Vec<T>>,
+}
+
+impl<T> ChunkPool<T> {
+    const fn new() -> Self {
+        Self { idle: Mutex::new(Vec::new()) }
+    }
+
+    fn acquire(&self, make: impl FnOnce() -> Option<T>) -> Option<T> {
+        let idle = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        // A driver allocation must never block another list's reset.
+        idle.or_else(make)
+    }
+
+    fn release(&self, chunks: &mut Vec<T>) {
+        if chunks.is_empty() {
+            return;
+        }
+        {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let keep = chunks.len().min(MAX_POOLED_CHUNKS - idle.len());
+            idle.extend(chunks.drain(chunks.len() - keep..));
+        }
+        // Release excess driver resources outside the pool lock.
+        chunks.clear();
+    }
+
+    fn prewarm(&self, count: usize, mut make: impl FnMut() -> Option<T>) {
+        let target = count.min(MAX_POOLED_CHUNKS);
+        let present = self.idle.lock().unwrap_or_else(|e| e.into_inner()).len();
+        for _ in present..target {
+            let Some(chunk) = make() else { break };
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() >= target {
+                break;
+            }
+            idle.push(chunk);
+        }
+    }
+}
+
+/// Optional gameplay startup warmup, after the host device is published.
+pub(crate) fn prewarm(count: usize) {
+    CHUNK_POOL.prewarm(count, chunk);
+}
 
 /// A title query open on a host list.
 pub(crate) struct Open {
@@ -303,7 +351,7 @@ impl Queries {
         }
         let slot = self.used;
         if (slot / CHUNK) as usize >= self.chunks.len() {
-            match chunk() {
+            match CHUNK_POOL.acquire(chunk) {
                 Some(c) => self.chunks.push(c),
                 None => {
                     for q in &mut self.open {
@@ -347,9 +395,7 @@ fn finish(list: &crate::host::HostList, q: &Open) {
     }
     let why = if q.lost {
         Some(C_NO_SLOT)
-    } else if q.recorded < q.draws {
-        // A partially recorded visibility proxy cannot prove occlusion.
-        // Match the existing fail-open policy for fully skipped draws.
+    } else if q.draws > 0 && q.recorded == 0 {
         Some(C_NONE_DRAWN)
     } else {
         None
@@ -475,9 +521,12 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
         }
     }
     list.queries().open.store(!q.open.is_empty(), Ordering::Relaxed);
-    heap.answers.pending(index).store(1, Ordering::Release);
-    let at = std::ptr::from_ref(heap.answers.pending(index)) as *mut u8;
-    list.defer_write(at, crate::queue::Written::Own(0), 8);
+    #[cfg(feature = "diagnostics")]
+    {
+        heap.answers.pending(index).store(1, Ordering::Relaxed);
+        let at = std::ptr::from_ref(heap.answers.pending(index)) as *mut u8;
+        list.defer_write(at, crate::queue::Written::Own(0), 8);
+    }
 }
 
 /// A title draw on `list` (`ran`: recorded on the host), with title
@@ -596,7 +645,75 @@ pub(crate) fn reset(list: &crate::host::HostList) {
     q.segment = None;
     q.open.clear();
     q.held.clear();
+    // Deferred Written::Add steps borrow mapped addresses. Only reset after
+    // landing may recycle them. An unreset list drops its chunks outright.
+    CHUNK_POOL.release(&mut q.chunks);
     list.queries().open.store(false, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_reuse_only_after_reset_and_allocate_unlocked() {
+        let pool = ChunkPool::new();
+        let mut chunks = vec![pool.acquire(|| {
+            assert!(pool.idle.try_lock().is_ok());
+            Some(7)
+        }).unwrap()];
+        assert_eq!(pool.acquire(|| None), None);
+        pool.release(&mut chunks);
+        assert!(chunks.is_empty());
+        assert_eq!(pool.acquire(|| panic!("expected reuse")), Some(7));
+    }
+
+    #[test]
+    fn prewarm_and_release_bound_idle_chunks() {
+        let pool = ChunkPool::new();
+        let mut made = 0;
+        pool.prewarm(usize::MAX, || {
+            assert!(pool.idle.try_lock().is_ok());
+            made += 1;
+            Some(made)
+        });
+        assert_eq!(made, MAX_POOLED_CHUNKS);
+        pool.prewarm(8, || panic!("already warm"));
+        let mut burst = vec![pool.acquire(|| None).unwrap(), 0, 0];
+        pool.release(&mut burst);
+        assert!(burst.is_empty());
+        assert_eq!(pool.idle.lock().unwrap().len(), MAX_POOLED_CHUNKS);
+    }
+
+    #[test]
+    fn failed_warmup_can_retry_and_excess_drops_unlocked() {
+        struct CheckDrop(std::sync::Weak<ChunkPool<CheckDrop>>);
+        impl Drop for CheckDrop {
+            fn drop(&mut self) {
+                if let Some(pool) = self.0.upgrade() {
+                    assert!(pool.idle.try_lock().is_ok());
+                }
+            }
+        }
+        let pool = Arc::new(ChunkPool::new());
+        pool.prewarm(8, || None);
+        assert!(pool.idle.lock().unwrap().is_empty());
+        pool.prewarm(MAX_POOLED_CHUNKS, || Some(CheckDrop(Arc::downgrade(&pool))));
+        pool.release(&mut vec![CheckDrop(Arc::downgrade(&pool))]);
+        assert_eq!(pool.idle.lock().unwrap().len(), MAX_POOLED_CHUNKS);
+    }
+
+    #[test]
+    fn empty_reset_skips_lock_and_unreset_drop_does_not_recycle() {
+        let pool = ChunkPool::new();
+        let chunk = Arc::new(());
+        let unreset = vec![pool.acquire(|| Some(chunk.clone())).unwrap()];
+        drop(unreset);
+        assert_eq!(Arc::strong_count(&chunk), 1);
+        let idle = pool.idle.lock().unwrap();
+        pool.release(&mut Vec::new());
+        assert!(idle.is_empty());
+    }
 }
 
 // The counters (diagnostics builds).

@@ -82,11 +82,11 @@ static SCRATCH: Mutex<ScratchPool<ID3D12Resource>> = Mutex::new(ScratchPool::new
 
 fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>) -> usize {
     match figures {
-        Some((f, _)) if f.budget != 0 && f.used >= f.budget => 1,
+        Some((f, _)) if f.over_budget() => 1,
         Some((f, _)) if f.budget != 0 && f.used > f.target() => {
             if tight { 1 } else { 2 }
         }
-        Some((f, threshold)) if tight && f.used > threshold => 2,
+        Some((f, threshold)) if tight && f.budget != 0 && f.used > threshold => 2,
         _ => {
             if tight {
                 SCRATCH_ARENAS_TIGHT
@@ -99,7 +99,7 @@ fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>)
 
 fn current_arena_limit() -> usize {
     let tight = crate::cardmem::tight_budget();
-    let figures = crate::cardmem::figures().map(|f| (f, f.target().saturating_sub(256 << 20)));
+    let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
     arena_limit_for(tight, figures)
 }
 
@@ -130,15 +130,24 @@ fn output_buffer_in<T: Clone>(
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
     // 1. Pack into an already-active arena from the same frame so same-frame
     //    mips share one retire hold and minimize state transitions.
+    // Pick the fullest fit among at most four arenas. This preserves a
+    // larger contiguous tail for the next mip without moving live data.
+    let mut best = None;
     for arena in &pool.arenas {
         if Arc::strong_count(arena) > 1 && arena.frame.load(Ordering::Relaxed) == frame {
             let at = arena.used.load(Ordering::Relaxed);
-            if at + len <= SCRATCH_BYTES {
-                arena.used.store(at + len, Ordering::Relaxed);
-                arena.idle_since.store(0, Ordering::Relaxed);
-                return Some((arena.buffer.clone(), at, arena.clone()));
+            if at + len <= SCRATCH_BYTES && best.is_none_or(|(_, used)| at > used) {
+                best = Some((arena, at));
+                if at + len == SCRATCH_BYTES {
+                    break;
+                }
             }
         }
+    }
+    if let Some((arena, at)) = best {
+        arena.used.store(at + len, Ordering::Relaxed);
+        arena.idle_since.store(0, Ordering::Relaxed);
+        return Some((arena.buffer.clone(), at, arena.clone()));
     }
     // 2. Prefer a retired idle arena over re-pinning an older in-flight arena.
     //    The pool is the only owner once all submitted work has retired; only
@@ -191,7 +200,7 @@ fn output_buffer_in<T: Clone>(
 /// when VRAM is over budget). Called periodically off the hot streaming path.
 pub(crate) fn trim_idle() {
     let figures = crate::cardmem::figures();
-    let over_budget = figures.is_some_and(|f| f.budget != 0 && f.used >= f.budget);
+    let over_budget = figures.is_some_and(|f| f.over_budget());
     let limit = current_arena_limit();
     let keep = if over_budget { 0 } else { 1 };
     let dropped = trim_idle_in(&SCRATCH, crate::host::now_ms(), limit, keep, SCRATCH_IDLE_MS);
@@ -276,10 +285,29 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
 /// here is an internal FXC `cs_5_1` helper, not a title pipeline).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        crate::explicit_bool_env("LARP_GPU_DETILE")
-            .unwrap_or_else(|| !crate::rebar_fast_path().cpu_detile)
-    })
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_GPU_DETILE"))
+}
+
+fn make_scratch(size: u64) -> Option<ID3D12Resource> {
+    let host = crate::host::host()?;
+    crate::heaps::buffer(
+        &host.device,
+        crate::heaps::Kind::Card,
+        Pool::Streamed,
+        size,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+    .or_else(|| host.uav_buffer(Pool::Streamed, size))
+}
+
+/// Call after gameplay host initialization. A full-size reservation cannot
+/// consume space in an active arena. Dropping it leaves the whole arena idle.
+pub(crate) fn prewarm() {
+    if !enabled() || crate::cardmem::figures().is_some_and(|f| f.over_budget()) || pass().is_none() {
+        return;
+    }
+    drop(output_buffer_in(&SCRATCH, SCRATCH_BYTES, crate::frame::current(), 1, make_scratch));
 }
 
 /// The source upload and scratch output must live until the mip send finishes.
@@ -313,7 +341,6 @@ pub(crate) fn prepare(
     if !enabled() || !supports(layout, mip) || pass().is_none() || source.len() > u32::MAX as usize {
         return None;
     }
-    let host = crate::host::host()?;
     let params = parameters(layout, mip, footprint.Footprint.RowPitch)?;
     // The last row may omit trailing pitch padding. Check the shader's
     // actual stores against the same footprint we reserve and later copy.
@@ -323,21 +350,7 @@ pub(crate) fn prepare(
     if row > pitch || last.checked_add(row)? > output_bytes {
         return None;
     }
-    let (output, output_at, scratch) = output_buffer(output_bytes, |size| {
-        // Avoid growing optional scratch while DXGI is already at its target.
-        if !crate::cardmem::may_grow(size) {
-            return None;
-        }
-        crate::heaps::buffer(
-            &host.device,
-            crate::heaps::Kind::Card,
-            Pool::Streamed,
-            size,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )
-        .or_else(|| host.uav_buffer(Pool::Streamed, size))
-    })?;
+    let (output, output_at, scratch) = output_buffer(output_bytes, make_scratch)?;
     let (raw, raw_at, data) = crate::texevents::upload_memory(source.len() as u64)?;
     // SAFETY: upload_memory maps at least source.len() writable bytes at data.
     unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) };
@@ -382,8 +395,19 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
     Some(params)
 }
 
+// Runtime recording only, outside the manifest's LARP_ inputs.
+fn batch_setting(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+}
+
+fn batch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| batch_setting(std::env::var("VODKA_BATCH_DETILE").ok().as_deref()))
+}
+
 enum Command<'a, O, D> {
     Transition(&'a [&'a D], D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES),
+    BindPass,
     Dispatch(&'a D),
     Copy(&'a O),
 }
@@ -404,12 +428,8 @@ fn schedule_wave<'a, O, D: 'a>(
     if batch && ops.len() > 1 {
         let mut arenas = smallvec::SmallVec::<[&D; SCRATCH_ARENAS_MAX]>::new();
         let mut spans = smallvec::SmallVec::<[(usize, u64, u64); 16]>::new();
-        let mut dispatches = smallvec::SmallVec::<[&D; 16]>::new();
-        let mut ordered = true;
         for d in ops.iter().filter_map(&detile) {
-            dispatches.push(d);
             let span = region(d);
-            ordered &= spans.last().is_none_or(|last| *last <= span);
             if !arenas.iter().any(|a| region(a).0 == span.0) {
                 arenas.push(d);
             }
@@ -423,13 +443,14 @@ fn schedule_wave<'a, O, D: 'a>(
             }
             return;
         }
-        if !ordered { spans.sort_unstable(); }
+        spans.sort_unstable();
         if spans
             .windows(2)
             .all(|w| w[0].0 != w[1].0 || w[0].2 <= w[1].1)
         {
             emit(Transition(&arenas, common, uav));
-            for d in dispatches {
+            emit(BindPass);
+            for d in ops.iter().filter_map(&detile) {
                 emit(Dispatch(d));
             }
             emit(Transition(&arenas, uav, source));
@@ -441,9 +462,15 @@ fn schedule_wave<'a, O, D: 'a>(
         }
     }
     // A reused reservation must be copied before another dispatch writes it.
+    // Texture copies and transitions leave the compute pass bound.
+    let mut bound_pass = false;
     for op in ops {
         if let Some(d) = detile(op) {
             emit(Transition(&[d], common, uav));
+            if !bound_pass {
+                emit(BindPass);
+                bound_pass = true;
+            }
             emit(Dispatch(d));
             emit(Transition(&[d], uav, source));
             emit(Copy(op));
@@ -470,7 +497,7 @@ pub(crate) unsafe fn record_wave<'a, O>(
     // trigger shader compilation, even when GPU detiling is disabled.
     let pass = PASS.get().and_then(Option::as_ref);
     // SAFETY: forward the caller's open list, resource holds and copy contract.
-    unsafe { record_wave_with(pass, list, ops, true, detile, copy) };
+    unsafe { record_wave_with(pass, list, ops, batch_enabled(), detile, copy) };
 }
 
 // SAFETY: same list and resource contract as record_wave. The test supplies
@@ -483,9 +510,6 @@ unsafe fn record_wave_with<'a, O>(
     detile: impl Fn(&'a O) -> Option<&'a Prepared>,
     mut copy: impl FnMut(&O),
 ) {
-    // Transitions and CopyTextureRegion preserve compute bindings. Keep the
-    // cache local to this wave so other passes never inherit stale state.
-    let mut bound = false;
     schedule_wave(
         ops,
         batch,
@@ -500,17 +524,17 @@ unsafe fn record_wave_with<'a, O>(
                 // SAFETY: the caller holds each arena through submission.
                 unsafe { list.ResourceBarrier(&barriers) };
             }
-            Command::Dispatch(d) => {
-                // SAFETY: prepare initialized the pass and reserved this UAV range.
+            Command::BindPass => {
+                let pass = pass.expect("prepared detile pass");
+                // SAFETY: prepare initialized this pass for the open list's device.
                 unsafe {
-                    if !bound {
-                        let pass = pass.expect("prepared detile pass");
-                        list.SetComputeRootSignature(&pass.root);
-                        list.SetPipelineState(&pass.pipeline);
-                        bound = true;
-                    }
-                    dispatch(list, d);
+                    list.SetComputeRootSignature(&pass.root);
+                    list.SetPipelineState(&pass.pipeline);
                 }
+            }
+            Command::Dispatch(d) => {
+                // SAFETY: the wave bound the pass and prepare reserved this UAV range.
+                unsafe { dispatch(list, d) };
             }
             Command::Copy(op) => copy(op),
         },
@@ -571,6 +595,7 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Event {
         Barrier(Vec<usize>, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES),
+        BindPass,
         Dispatch(Op),
         Copy(Op),
     }
@@ -591,6 +616,7 @@ mod tests {
                     Command::Transition(arenas, before, after) => {
                         Event::Barrier(arenas.iter().map(|d| region(d).0).collect(), before, after)
                     }
+                    Command::BindPass => Event::BindPass,
                     Command::Dispatch(d) => Event::Dispatch(*d),
                     Command::Copy(op) => Event::Copy(*op),
                 })
@@ -599,8 +625,158 @@ mod tests {
         events
     }
 
+    #[test]
+    fn detile_batch_defaults_on_and_accepts_kill_switches() {
+        assert!(batch_setting(None));
+        assert!(batch_setting(Some("1")));
+        for off in ["0", " off ", "FALSE", "No"] {
+            assert!(!batch_setting(Some(off)));
+        }
+        let ops = [Op::Gpu(1, 0, 512), Op::Gpu(1, 512, 1024)];
+        assert_eq!(trace(&ops, batch_setting(Some("0"))), trace(&ops, false));
+    }
 
+    #[test]
+    fn detile_wave_batches_each_arena_once_and_preserves_mixed_writes() {
+        use Event::*;
+        use Op::*;
+        // All copies can target the same subresource. Arena 7 reservations
+        // arrive out of order, adjacent, and interleaved with another arena.
+        let a = Gpu(7, 512, 1024);
+        let b = Gpu(3, 0, 512);
+        let c = Gpu(7, 0, 512);
+        let ops = [Upload, a, CardCopy, b, Upload, c];
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        assert_eq!(
+            trace(&ops, true),
+            [
+                Barrier(vec![7, 3], common, uav),
+                BindPass,
+                Dispatch(a),
+                Dispatch(b),
+                Dispatch(c),
+                Barrier(vec![7, 3], uav, source),
+                Copy(Upload),
+                Copy(a),
+                Copy(CardCopy),
+                Copy(b),
+                Copy(Upload),
+                Copy(c),
+                Barrier(vec![7, 3], source, common),
+            ]
+        );
+    }
 
+    #[test]
+    fn detile_wave_reduces_many_uploads_to_three_transitions() {
+        let ops: Vec<_> = (0..32)
+            .map(|i| Op::Gpu(1, i * 512, (i + 1) * 512))
+            .collect();
+        for (batch, expected) in [(false, 3 * ops.len()), (true, 3)] {
+            let events = trace(&ops, batch);
+            let count: usize = events
+                .iter()
+                .map(|e| match e {
+                    Event::Barrier(arenas, ..) => arenas.len(),
+                    _ => 0,
+                })
+                .sum();
+            assert_eq!(count, expected);
+            assert_eq!(events.iter().filter(|e| matches!(e, Event::BindPass)).count(), 1);
+            assert_eq!(events[1], Event::BindPass);
+            assert_eq!(events.len(), expected + 2 * ops.len() + 1);
+        }
+    }
+
+    #[test]
+    fn detile_wave_serializes_aliases_and_skips_non_gpu_waves() {
+        use Op::*;
+        let a = Gpu(1, 512, 2048);
+        for alias in [a, Gpu(1, 0, 1024), Gpu(1, 1024, 1536)] {
+            let ops = [a, Upload, Gpu(2, 0, 512), alias];
+            assert_eq!(trace(&ops, true), trace(&ops, false));
+        }
+        assert_eq!(
+            trace(&[Upload, CardCopy], true),
+            [Event::Copy(Upload), Event::Copy(CardCopy)]
+        );
+        assert!(trace(&[], true).is_empty());
+    }
+
+    #[test]
+    fn scratch_pool_keeps_a_large_tail_for_the_next_mip() {
+        for limit in [2, 3] {
+            let pool = Mutex::new(ScratchPool::new());
+            let reserve = |mib: u64| output_buffer_in(&pool, mib << 20, 1, limit, Some).unwrap();
+            let a = reserve(9);
+            let b = reserve(12);
+            // First fit leaves 3 and 4 MiB free, forcing growth or CPU fallback.
+            let small = reserve(4);
+            let large = reserve(7);
+            assert!(Arc::ptr_eq(&small.2, &b.2));
+            assert_eq!(small.1, 12 << 20);
+            assert!(Arc::ptr_eq(&large.2, &a.2));
+            assert_eq!(large.1, 9 << 20);
+            assert_eq!(pool.lock().unwrap().arenas.len(), 2);
+        }
+    }
+
+    #[test]
+    fn scratch_best_fit_breaks_equal_tails_in_pool_order() {
+        let pool = Mutex::new(ScratchPool::new());
+        let a = output_buffer_in(&pool, 9 << 20, 1, 2, Some).unwrap();
+        let b = output_buffer_in(&pool, 9 << 20, 1, 2, Some).unwrap();
+        let small = output_buffer_in(&pool, 1, 1, 2, Some).unwrap();
+        assert!(Arc::ptr_eq(&small.2, &a.2));
+        assert_eq!(small.1, 9 << 20);
+        let large = output_buffer_in(&pool, 7 << 20, 1, 2, Some).unwrap();
+        assert!(Arc::ptr_eq(&large.2, &b.2));
+    }
+
+    #[test]
+    fn scratch_best_fit_falls_through_to_idle_growth_then_old_frame() {
+        let pool = Mutex::new(ScratchPool::new());
+        let old = output_buffer_in(&pool, 512, 1, 3, Some).unwrap();
+        let spare = output_buffer_in(&pool, SCRATCH_BYTES, 1, 3, Some).unwrap();
+        let address = Arc::as_ptr(&spare.2);
+        drop(spare);
+        let reused = output_buffer_in(&pool, SCRATCH_BYTES, 2, 3, |_| panic!("idle available")).unwrap();
+        assert_eq!(Arc::as_ptr(&reused.2), address);
+        assert_eq!(reused.1, 0);
+        let grown = output_buffer_in(&pool, SCRATCH_BYTES, 2, 3, Some).unwrap();
+        assert_eq!(pool.lock().unwrap().arenas.len(), 3);
+        assert!(!Arc::ptr_eq(&grown.2, &old.2));
+        let tail = output_buffer_in(&pool, 512, 2, 3, |_| panic!("at limit")).unwrap();
+        assert!(Arc::ptr_eq(&tail.2, &old.2));
+        assert_eq!(tail.1, 512);
+        assert!(output_buffer_in(&pool, SCRATCH_BYTES, 2, 3, |_| panic!("at limit")).is_none());
+    }
+
+    #[test]
+    fn scratch_best_fit_concurrent_reservations_are_disjoint() {
+        let pool = Mutex::new(ScratchPool::new());
+        let a = output_buffer_in(&pool, 9 << 20, 1, 2, Some).unwrap();
+        let b = output_buffer_in(&pool, 12 << 20, 1, 2, Some).unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4).map(|_| scope.spawn(|| {
+                start.wait();
+                output_buffer_in(&pool, 1 << 20, 1, 2, |_| panic!("no growth")).unwrap()
+            })).collect();
+            let mut offsets = workers.into_iter().map(|worker| {
+                let (_, at, held) = worker.join().unwrap();
+                assert!(Arc::ptr_eq(&held, &b.2));
+                at
+            }).collect::<Vec<_>>();
+            offsets.sort_unstable();
+            assert_eq!(offsets, [12 << 20, 13 << 20, 14 << 20, 15 << 20]);
+        });
+        let large = output_buffer_in(&pool, 7 << 20, 1, 2, |_| panic!("no growth")).unwrap();
+        assert!(Arc::ptr_eq(&large.2, &a.2));
+        assert_eq!(large.1, 9 << 20);
+    }
 
     #[test]
     fn scratch_pool_bounds_bursts_and_reuses_only_retired_space() {
@@ -623,7 +799,65 @@ mod tests {
         assert!(reserve(u64::MAX).is_none());
     }
 
+    #[test]
+    fn scratch_pool_avoids_repinning_nearly_full_older_frame_arenas() {
+        let pool = Mutex::new(ScratchPool::new());
+        let make = |size| Some(size);
+        // Frame 1 fills arena 0 past half capacity (12 MiB of 16 MiB).
+        let frame1 = output_buffer_in(&pool, 12 << 20, 1, 2, make).unwrap();
+        assert_eq!(frame1.1, 0);
+        // Frame 2 arrives while frame 1 is still in flight: small mip must NOT
+        // re-pin arena 0, so arena 0 can retire cleanly after frame 1 finishes.
+        let frame2 = output_buffer_in(&pool, 256 << 10, 2, 2, make).unwrap();
+        assert!(!Arc::ptr_eq(&frame1.2, &frame2.2));
+        assert_eq!(frame2.1, 0);
+        // Same-frame mips pack into frame 2's arena.
+        let frame2_b = output_buffer_in(&pool, 256 << 10, 2, 2, |_| panic!("pack same frame")).unwrap();
+        assert!(Arc::ptr_eq(&frame2.2, &frame2_b.2));
+        assert_eq!(frame2_b.1, 256 << 10);
+        // Frame 3 arrives with both arenas in flight at limit=2: arena 0 is >=50%
+        // full so it is NOT re-pinned; arena 1 is <50% full so frame 3 may share it.
+        let frame3 = output_buffer_in(&pool, 512 << 10, 3, 2, |_| panic!("at limit")).unwrap();
+        assert!(Arc::ptr_eq(&frame2.2, &frame3.2));
+        // Once frame 1 retires, arena 0 resets cleanly to offset 0.
+        drop(frame1);
+        let reused = output_buffer_in(&pool, 1 << 20, 4, 2, |_| panic!("reuse idle")).unwrap();
+        assert_eq!(reused.1, 0);
+        assert!(!Arc::ptr_eq(&frame2.2, &reused.2));
+    }
 
+    #[test]
+    fn scratch_pool_trims_idle_arenas_and_respects_vram_pressure() {
+        use crate::cardmem::Figures;
+        let f = Figures { budget: 7 << 30, system: 8 << 30, used: 4 << 30 };
+        let threshold = crate::cardmem::compaction_threshold_for(f, true);
+        assert_eq!(arena_limit_for(false, Some((f, threshold))), SCRATCH_ARENAS_MAX);
+        assert_eq!(arena_limit_for(true, Some((f, threshold))), SCRATCH_ARENAS_TIGHT);
+        let invalid = Figures { budget: 0, system: 0, ..f };
+        assert_eq!(arena_limit_for(true, Some((invalid, 0))), SCRATCH_ARENAS_TIGHT);
+        assert_eq!(arena_limit_for(false, Some((invalid, 0))), SCRATCH_ARENAS_MAX);
+        assert_eq!(arena_limit_for(true, Some((Figures { used: threshold + 1, ..f }, threshold))), 2);
+        assert_eq!(arena_limit_for(true, Some((Figures { used: f.target() + 1, ..f }, threshold))), 1);
+        assert_eq!(arena_limit_for(false, Some((Figures { used: f.target() + 1, ..f }, threshold))), 2);
+        assert_eq!(arena_limit_for(false, Some((Figures { used: f.budget + 1, ..f }, threshold))), 1);
+
+        let pool = Mutex::new(ScratchPool::new());
+        let a = output_buffer_in(&pool, SCRATCH_BYTES, 1, 3, Some).unwrap();
+        let b = output_buffer_in(&pool, SCRATCH_BYTES, 1, 3, Some).unwrap();
+        let c = output_buffer_in(&pool, SCRATCH_BYTES, 1, 3, Some).unwrap();
+        drop((a, b, c));
+        // First tick stamps idle_since; excess above limit=3 is 0 so none dropped yet.
+        assert!(trim_idle_in(&pool, 1_000, 3, 1, SCRATCH_IDLE_MS).is_empty());
+        assert_eq!(pool.lock().unwrap().arenas.len(), 3);
+        // After SCRATCH_IDLE_MS, keep only 1 warm idle arena.
+        let dropped = trim_idle_in(&pool, 1_000 + SCRATCH_IDLE_MS, 3, 1, SCRATCH_IDLE_MS);
+        assert_eq!(dropped.len(), 2);
+        assert_eq!(pool.lock().unwrap().arenas.len(), 1);
+        // Over-budget (keep=0) drops even the warm arena immediately.
+        let dropped = trim_idle_in(&pool, 2_000 + SCRATCH_IDLE_MS, 1, 0, SCRATCH_IDLE_MS);
+        assert_eq!(dropped.len(), 1);
+        assert!(pool.lock().unwrap().arenas.is_empty());
+    }
 
     #[test]
     fn scratch_allocation_is_unlocked_and_failure_allows_retry() {

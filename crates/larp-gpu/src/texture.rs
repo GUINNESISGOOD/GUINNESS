@@ -163,6 +163,34 @@ unsafe impl Sync for Through {}
 /// The copy plans of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
 
+/// W5A, adapted from recompdev/tequila 49973e7 (GPL-3.0). Even the
+/// first copy can follow a shader read in another list of the same
+/// ExecuteCommandLists batch. Order reads before the write and publish
+/// the result to later shader reads without changing the view's layout.
+fn alias_writes(mut record: impl FnMut(D3D12_TEXTURE_BARRIER), write: impl FnOnce()) {
+    let barrier = |before, after, src, dst| D3D12_TEXTURE_BARRIER {
+        SyncBefore: before,
+        SyncAfter: after,
+        AccessBefore: src,
+        AccessAfter: dst,
+        LayoutBefore: D3D12_BARRIER_LAYOUT_COMMON,
+        LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: u32::MAX,
+            ..Default::default()
+        },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        ..Default::default()
+    };
+    let shader = D3D12_BARRIER_SYNC_ALL_SHADING;
+    let read = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+    let copy = D3D12_BARRIER_SYNC_COPY;
+    let dest = D3D12_BARRIER_ACCESS_COPY_DEST;
+    record(barrier(shader, copy, read, dest));
+    write();
+    record(barrier(copy, shader, dest, read));
+}
+
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
@@ -296,16 +324,29 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
+    // Include any pending transitions of the source before either copy path.
+    list.flush_pending_barriers();
+    let record = |mut barrier: D3D12_TEXTURE_BARRIER| {
+        // SAFETY: the barrier borrows the live destination through the
+        // Barrier call. Its ManuallyDrop field does not release the pointer.
+        barrier.pResource = unsafe { std::mem::transmute_copy(to) };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &barrier },
+        };
+        // SAFETY: an open list, with both group and barrier live for the call.
+        unsafe { list.list7.Barrier(&[group]) };
+    };
     let through = match plan.as_ref() {
         AliasPlan::Direct => {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
             crate::formatviews::add(crate::formatviews::N::Copies, 1);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
-            list.flush_pending_barriers();
             // SAFETY: an open list and live compatible resources (`from` is in
             // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
-            unsafe { list.list.CopyResource(to, from) };
+            alias_writes(record, || unsafe { list.list.CopyResource(to, from) });
             return true;
         }
         AliasPlan::Through(through) => {
@@ -381,10 +422,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+    }
+    // SAFETY: the staging buffer is now readable and each footprint
+    // describes the corresponding destination subresource.
+    alias_writes(record, || unsafe {
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
+    });
+    // SAFETY: restore the live staging buffer before its next use.
+    unsafe {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
@@ -544,47 +592,21 @@ pub(crate) struct Part {
     pub(crate) slice: u32,
     pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     pub(crate) rows: u32,
-    pub(crate) row_bytes: u64,
 }
 
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
 /// (said once).
-pub(crate) fn detile_into(
-    layout: &larp_formats::texture::Layout,
-    tiled: &[u8],
-    data: *mut u8,
-    upload_bytes: u64,
-    parts: &[Part],
-) -> bool {
+pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
     for p in parts {
         let f = p.footprint.Footprint;
-        let pitch = u64::from(f.RowPitch);
-        let rows = u64::from(p.rows);
-        let depth_pitch = pitch * rows;
-        // GetCopyableFootprints can omit padding after the final row.
-        // Match the allocated range even when that row is narrower than its pitch.
-        let bytes = depth_pitch.checked_mul(u64::from(f.Depth))
-            .and_then(|padded| padded.checked_sub(pitch))
-            .and_then(|prefix| prefix.checked_add(p.row_bytes));
-        let Some(bytes) = bytes.filter(|&bytes| {
-            rows != 0 && f.Depth != 0 && p.row_bytes != 0 && p.row_bytes <= pitch
-                && bytes <= isize::MAX as u64
-                && p.footprint.Offset <= upload_bytes
-                && bytes <= upload_bytes - p.footprint.Offset
-        }) else {
-            once!(mip = p.mip, slice = p.slice, rows, pitch, row_bytes = p.row_bytes, upload_bytes,
-                "texture upload footprint exceeds its mapped range");
-            return false;
-        };
-        // SAFETY: the caller holds this mapped upload cut. The checked
-        // footprint lies entirely within it and excludes trailing padding.
-        let linear = unsafe {
-            std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), bytes as usize)
-        };
-        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch as usize, depth_pitch as usize) {
+        let pitch = f.RowPitch as usize;
+        let len = pitch * p.rows as usize * f.Depth as usize;
+        // SAFETY: the caller's upload memory holds every part's footprint.
+        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
+        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
             return false;
         }
@@ -718,4 +740,37 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    #[test]
+    fn alias_writes_emit_war_and_raw_on_all_subresources_in_common() {
+        use std::cell::Cell;
+        // One direct copy or several staged subresources, bracketed once.
+        for parts in [1, 6] {
+            let writes = Cell::new(0);
+            let mut events = Vec::new();
+            alias_writes(
+                |b| {
+                    assert_eq!([b.LayoutBefore, b.LayoutAfter], [D3D12_BARRIER_LAYOUT_COMMON; 2]);
+                    assert_eq!(b.Subresources.IndexOrFirstMipLevel, u32::MAX);
+                    assert_eq!(b.Flags, D3D12_TEXTURE_BARRIER_FLAG_NONE);
+                    events.push((writes.get(), b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter));
+                },
+                || {
+                    for _ in 0..parts {
+                        writes.set(writes.get() + 1);
+                    }
+                },
+            );
+            let shader = D3D12_BARRIER_SYNC_ALL_SHADING;
+            let copy = D3D12_BARRIER_SYNC_COPY;
+            let read = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+            let dest = D3D12_BARRIER_ACCESS_COPY_DEST;
+            assert_eq!(events, [(0, shader, copy, read, dest), (parts, copy, shader, dest, read)]);
+        }
+    }
 }

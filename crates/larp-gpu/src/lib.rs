@@ -33,10 +33,10 @@ mod heaps;
 mod refill;
 mod sparse;
 pub mod cardmem;
-mod stream_budget;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+mod directslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -93,7 +93,6 @@ mod formatviews;
 mod halves;
 mod host;
 mod indirect;
-mod work_graph;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
@@ -108,16 +107,13 @@ mod queues;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;
-pub mod replay;
 mod residency;
-mod residency_priority;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod renderopt;
 mod rt;
 mod sampler;
-mod cache_space;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
@@ -131,8 +127,6 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
-mod sustained;
-mod resident_words;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
@@ -141,8 +135,12 @@ mod texture;
 mod titleviews;
 mod planes;
 mod stall;
+#[cfg(feature = "diagnostics")]
+pub use stall::ticks;
 pub mod streamed;
 pub mod tablefill;
+mod vendor;
+pub use vendor::{TranslationFixture, TranslationProfile, stand_in_for};
 mod vmcalls;
 mod watch;
 pub mod wcheap;
@@ -150,10 +148,11 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use draw::world_drawn_for;
 pub use host::{
-    alt_enter, ask_display_mode, closes_game_window, display_mode_status, on_background_thread,
-    pace_line, set_pace_line, note_fence_us, on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
-    set_frame_threads, window_input,
+    alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
+    on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
+    require_gameplay_device, set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
@@ -228,142 +227,4 @@ fn enabled_by_default(name: &str) -> bool {
         let value = value.trim();
         value == "0" || value.eq_ignore_ascii_case("off")
     })
-}
-
-/// Default-on runtime optimization, cached at its individual call site.
-pub(crate) fn optimization(name: &str) -> bool {
-    std::env::var(name).map_or(true, |v| {
-        !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false")
-    })
-}
-
-pub(crate) fn cut_batch() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| optimization("LARP_CUT_BATCH"))
-}
-
-pub(crate) fn cut_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CUT_TRACE").is_ok_and(|v| v == "1"))
-}
-
-/// Parses an explicit boolean env var (`Some(true)` for `1|on|true|yes`,
-/// `Some(false)` for `0|off|false|no`, `None` when unset or unrecognized).
-pub(crate) fn explicit_bool_env(name: &str) -> Option<bool> {
-    let raw = std::env::var(name).ok()?;
-    parse_explicit_bool(&raw)
-}
-
-fn parse_explicit_bool(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Some(true),
-        "0" | "off" | "false" | "no" => Some(false),
-        _ => None,
-    }
-}
-
-/// Capability-checked runtime profile resolved from `LARP_REBAR_FAST_PATH`
-/// (`opt-in =1` or `auto`, default off). Individual explicit switches
-/// (`LARP_HEAP_DIRECT`, `LARP_OBJECT_DIRECT`, `LARP_SUBMIT_AHEAD`,
-/// `LARP_GPU_DETILE`) always take precedence over this profile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RebarProfile {
-    pub active: bool,
-    pub heap_direct: bool,
-    pub object_direct: bool,
-    pub submit_ahead: bool,
-    pub cpu_detile: bool,
-}
-
-fn resolve_rebar_profile(
-    env: Option<&str>,
-    gpu_upload_heaps: bool,
-    logical_cpus: usize,
-    late_submit: bool,
-) -> RebarProfile {
-    let enabled = env.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes" | "auto"
-        )
-    });
-    if !enabled {
-        return RebarProfile {
-            active: false,
-            heap_direct: false,
-            object_direct: false,
-            submit_ahead: false,
-            cpu_detile: false,
-        };
-    }
-    RebarProfile {
-        active: true,
-        heap_direct: gpu_upload_heaps,
-        object_direct: gpu_upload_heaps,
-        submit_ahead: late_submit,
-        cpu_detile: logical_cpus >= 12,
-    }
-}
-
-pub(crate) fn rebar_fast_path() -> RebarProfile {
-    static PROFILE: std::sync::OnceLock<RebarProfile> = std::sync::OnceLock::new();
-    *PROFILE.get_or_init(|| {
-        let raw = std::env::var("LARP_REBAR_FAST_PATH").ok();
-        let upload_heaps = host::host().is_some_and(|h| h.card_mapped_supported());
-        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-        let late = host::late();
-        let profile = resolve_rebar_profile(raw.as_deref(), upload_heaps, cpus, late);
-        if profile.active {
-            tracing::info!(
-                heap_direct = profile.heap_direct,
-                object_direct = profile.object_direct,
-                submit_ahead = profile.submit_ahead,
-                cpu_detile = profile.cpu_detile,
-                gpu_upload_heaps = upload_heaps,
-                logical_cpus = cpus,
-                "LARP_REBAR_FAST_PATH: resolved capability-checked baseline profile (explicit switches override)"
-            );
-        }
-        profile
-    })
-}
-
-#[cfg(test)]
-mod rebar_profile_tests {
-    use super::*;
-
-    #[test]
-    fn rebar_fast_path_respects_capabilities_and_opt_in() {
-        let off = resolve_rebar_profile(None, true, 24, true);
-        assert!(!off.active && !off.heap_direct && !off.object_direct && !off.submit_ahead && !off.cpu_detile);
-        assert!(!resolve_rebar_profile(Some("0"), true, 24, true).active);
-
-        let full = resolve_rebar_profile(Some("auto"), true, 24, true);
-        assert_eq!(
-            full,
-            RebarProfile {
-                active: true,
-                heap_direct: true,
-                object_direct: true,
-                submit_ahead: true,
-                cpu_detile: true,
-            }
-        );
-
-        let no_rebar_small_cpu = resolve_rebar_profile(Some("1"), false, 8, false);
-        assert_eq!(
-            no_rebar_small_cpu,
-            RebarProfile {
-                active: true,
-                heap_direct: false,
-                object_direct: false,
-                submit_ahead: false,
-                cpu_detile: false,
-            }
-        );
-
-        assert_eq!(parse_explicit_bool("1"), Some(true));
-        assert_eq!(parse_explicit_bool("OFF"), Some(false));
-        assert_eq!(parse_explicit_bool("auto"), None);
-    }
 }

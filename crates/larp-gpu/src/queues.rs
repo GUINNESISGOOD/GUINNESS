@@ -9,9 +9,10 @@
 //! are final and that no list still to run depends on as they were (the
 //! fed graphics heap, buffer objects, taken buffers, the pieces' bytes)
 //! go to the copy queue (`crate::host::Host::copy_send`, `pieces_send`);
-//! every submission's
-//! queue goes behind its fence, and neither host queue waits for the other
-//! on their account. Everything else of the layer's own that goes to the
+//! every submission's queue goes behind its fence. Optional fed-heap
+//! scatter writes the same disjoint ranges on graphics without waiting
+//! for compute. Later compute submissions wait for its graphics mark.
+//! Everything else of the layer's own that goes to the
 //! card ahead of a submission's lists (the readback objects' bytes,
 //! textures, the sends to copies in the card's memory, the card copies
 //! between host copies) goes to [`GRAPHICS`],
@@ -49,7 +50,7 @@
 //!   layout changes the title's barriers state order nothing here: they
 //!   stand where they stand on the console (`crate::barriers`), and the
 //!   title orders them by its fences;
-//! - the layer's sends to the graphics queue: one goes behind every
+//! - potentially aliasing sends to the graphics queue go behind every
 //!   compute flight the card may still run (what their shaders read
 //!   through views picked from a heap is not tracked); compute lists go
 //!   behind every send before them (the graphics queue's fence is
@@ -89,36 +90,16 @@ pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         // Default ON in VODKA (benchmarked +14.2% city 1% lows, faster load); opt out via `LARP_ASYNC_COMPUTE=0`/`off`.
-        let on = !one() && switch_on(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref());
+        let on = !one()
+            && match std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
+                Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+                _ => true,
+            };
         if on {
             tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
         }
         on
     })
-}
-
-/// What a switch that is on unless turned off reads as: off for `0`,
-/// `off`, `false` and `no` (any case, spaces around ignored).
-fn switch_on(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-/// Keep a separate execution boundary for coalesced graphics helpers
-/// when compute is active. Both ranges share the submission fence.
-pub(crate) fn dep_sched() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = switch_on(std::env::var("LARP_ASYNC_DEP_SCHED").ok().as_deref());
-        if !on {
-            tracing::info!("host queues: graphics helpers share the first execution range (LARP_ASYNC_DEP_SCHED=0)");
-        }
-        on
-    })
-}
-
-/// End the helper execution range only when title lists follow it.
-pub(crate) fn sends_boundary(wanted: bool, prelude: usize, lists: usize) -> Option<usize> {
-    (wanted && prelude > 0 && prelude < lists).then_some(prelude)
 }
 
 /// The D3D12 command queue type for host queue [`COMPUTE`].
@@ -222,20 +203,23 @@ static UNTOLD: [[std::sync::atomic::AtomicU64; 2]; 2] = [const { [const { std::s
 /// [`WHY_UNTOLD`] asked by a send of the layer's, by the send's kind (the
 /// `SEND_` places).
 #[cfg(feature = "diagnostics")]
-static UNTOLD_SENDS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static UNTOLD_SENDS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// The kinds of the layer's sends to the graphics queue that go behind the
 /// compute flights (`crate::host::Host::graphics_send`): the readback
 /// objects' bytes, the texture events' uploads, the mip handles' copies,
 /// the uploads into title texture objects, the sends to copies in the
-/// card's memory with the card copies between host copies, and the tile
-/// mappings of reserved buffers taken out (`crate::sparse`).
+/// card's memory with the card copies between host copies, the tile
+/// mappings of reserved buffers taken out (`crate::sparse`), and the
+/// layer's passes over the picture the title presents (`crate::dlss::nr`,
+/// `crate::host::Host::run_own_over_picture`).
 pub(crate) const SEND_READBACK: usize = 0;
 pub(crate) const SEND_EVENT_TEXTURES: usize = 1;
 pub(crate) const SEND_MIP_HANDLES: usize = 2;
 pub(crate) const SEND_OBJECT_TEXTURES: usize = 3;
 pub(crate) const SEND_COPIES: usize = 4;
 pub(crate) const SEND_TILES: usize = 5;
+pub(crate) const SEND_LAYER_PASSES: usize = 6;
 
 /// Diagnostics, since the last report, per host queue: of its
 /// submissions against the flights of the other queue the card may still
@@ -275,12 +259,35 @@ fn count(queue: usize, at: usize) {
     COUNTS[queue][at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A submission is prepared for host queue `queue` (diagnostics).
+static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn recent_compute(frame: u64, last: u64) -> bool {
+    frame.checked_sub(last).is_some_and(|age| age <= 4)
+}
+
+/// Expose the upload fence ahead of title work only while compute is active.
+pub(crate) fn split_async_prelude() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| async_compute() && !std::env::var("LARP_ASYNC_PRELUDE_SPLIT")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+        && recent_compute(crate::frame::current(), LAST_COMPUTE_FRAME.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[test]
+fn async_prelude_requires_recent_compute() {
+    assert!(!recent_compute(0, u64::MAX));
+    assert!(recent_compute(0, 0));
+    assert!(recent_compute(12, 8));
+    assert!(!recent_compute(13, 8));
+}
+
+/// A submission is prepared for host queue `queue`.
 pub(crate) fn submitted(queue: usize) {
+    if queue == COMPUTE {
+        LAST_COMPUTE_FRAME.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     count(queue, 0);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = queue;
 }
 
 /// A submission's lists went to host queue `queue`; `beside`: the other
@@ -456,7 +463,8 @@ pub(crate) fn line(frames: f64) {
          value waits {:.1}, a texture or range both touch {:.1}, a send touching what a flight names {:.1}, could \
          not tell {:.1} ({untold_g}; of the waits, asked by the layer's sends: {:.1} readback objects' bytes, {:.1} \
          the texture events' uploads, {:.1} the mip handles' copies, {:.1} uploads into texture objects, {:.1} sends \
-         to copies in the card's memory and card copies, {:.1} tile mappings taken out), a title list's wait for \
+         to copies in the card's memory and card copies, {:.1} tile mappings taken out, {:.1} the layer's passes \
+         over the presented picture), a title list's wait for \
          earlier work {:.1}); {settled:.1} settles with compute flights in the air; compute {:.1} prepared, {:.1} \
          sent, {:.1} of them with graphics work on the card they were not told to wait for; {:.1} waits for the \
          graphics queue, each by what asked the furthest (the title's value waits {:.1}, the sends ahead of them \
@@ -483,6 +491,7 @@ pub(crate) fn line(frames: f64) {
         sends[SEND_OBJECT_TEXTURES],
         sends[SEND_COPIES],
         sends[SEND_TILES],
+        sends[SEND_LAYER_PASSES],
         why(g, WHY_SETUP),
         k[0],
         k[1],
@@ -507,31 +516,4 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_switch_is_on_unless_turned_off() {
-        for on in [None, Some(""), Some("1"), Some("on"), Some("yes"), Some("2")] {
-            assert!(switch_on(on), "{on:?}");
-        }
-        for off in ["0", "off", "OFF", "false", "False", "no", " 0 "] {
-            assert!(!switch_on(Some(off)), "{off:?}");
-        }
-    }
-
-    #[test]
-    fn the_sends_are_cut_off_only_where_lists_follow_them() {
-        // Three sends ahead of four title lists: a signal behind the third.
-        assert_eq!(sends_boundary(true, 3, 7), Some(3));
-        // Not asked for (the switch off, no compute queue in use, or the
-        // sends not marked).
-        assert_eq!(sends_boundary(false, 3, 7), None);
-        // No sends; nothing but sends (the submission's signal is theirs).
-        assert_eq!(sends_boundary(true, 0, 4), None);
-        assert_eq!(sends_boundary(true, 3, 3), None);
-    }
 }

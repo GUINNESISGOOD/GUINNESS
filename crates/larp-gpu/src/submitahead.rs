@@ -23,7 +23,8 @@
 //!   queued calls are still pending.
 //!
 //! Drain points ([`drain`]) where the title thread waits until every call
-//! queued so far has executed: `PresentX`, final queue `Release`, and a null-queue
+//! queued so far has executed: `PresentX`, final queue `Release`, blocking
+//! `SetEventOnCompletion` with no event handle, and a null-queue
 //! `ExecuteCommandLists`. (Upstream also drains on queue `Suspend`; this tree
 //! has no queue suspend method, so there is no such drain point here.)
 //! Fences still signal when their flights land after the worker submits them,
@@ -49,19 +50,16 @@ use std::time::Instant;
 const MOST_QUEUED: usize = 64;
 
 /// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
-#[cfg(test)]
 fn opted_value(v: &str) -> bool {
     let v = v.trim();
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether `LARP_SUBMIT_AHEAD=1` (or `LARP_REBAR_FAST_PATH`) is active.
+/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let wanted = crate::explicit_bool_env("LARP_SUBMIT_AHEAD")
-            .unwrap_or_else(|| crate::rebar_fast_path().submit_ahead);
-        if !wanted {
+        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
             return false;
         }
         if !crate::host::late() {
@@ -103,6 +101,11 @@ static DONE: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     /// True on the `larp-submit-ahead` worker thread.
     static WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the caller is running on the `larp-submit-ahead` worker thread.
+pub(crate) fn on_worker() -> bool {
+    WORKER.get()
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Line> {

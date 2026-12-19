@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -106,22 +106,30 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// set and not 0).
 #[inline(always)]
 pub(crate) fn times() -> bool {
+    static CARDZONES_STATE: AtomicU8 = AtomicU8::new(0);
     static ON: OnceLock<bool> = OnceLock::new();
-    if let Some(&on) = ON.get() {
-        return on;
+    match CARDZONES_STATE.load(Ordering::Relaxed) {
+        0 => times_init(&CARDZONES_STATE, &ON),
+        state => state == 2,
     }
-    times_init(&ON)
 }
 
 #[cold]
 #[inline(never)]
-fn times_init(on: &OnceLock<bool>) -> bool {
-    *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+fn times_init(state: &AtomicU8, on: &OnceLock<bool>) -> bool {
+    *on.get_or_init(|| {
+        let enabled = std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0");
+        // No dependent data: this byte is the entire answer.
+        if crate::pipeline::hot_flags_cache() {
+            state.store(1 + u8::from(enabled), Ordering::Relaxed);
+        }
+        enabled
+    })
 }
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
-pub(crate) fn on() -> bool {
+fn on() -> bool {
     larp_tracy::ON || times()
 }
 
@@ -133,8 +141,8 @@ pub(crate) fn draws_by_pipeline() -> bool {
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
-fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+fn limit(timed: bool) -> usize {
+    if timed { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -209,8 +217,6 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
-    /// Whether a D3D12 `BeginEvent` marker (`LARP_PIX_MARKERS=1`) is currently open on this list.
-    pix_open: AtomicBool,
     marks: Mutex<Marks>,
 }
 
@@ -221,17 +227,10 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        let markers = crate::pix::markers();
-        if !on() && !markers {
-            return;
-        }
-        self.key.store(0, Ordering::Relaxed);
-        if markers {
-            self.pix_open.store(false, Ordering::Relaxed);
-        }
         if !on() {
             return;
         }
+        self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
@@ -279,32 +278,15 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    let timestamps = on();
-    let markers = crate::pix::markers();
-    if !timestamps && !markers {
+    let timed = times();
+    if !larp_tracy::ON && !timed {
         return;
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        let label = name();
-        if markers {
-            if list.zones.pix_open.swap(true, Ordering::Relaxed) {
-                crate::pix::end_event(&list.list);
-            }
-            if let Some(phase) = scope {
-                let full = format!("{phase} | {label}");
-                crate::pix::begin_event(&list.list, &full);
-            } else {
-                crate::pix::begin_event(&list.list, &label);
-            }
-        }
-        if timestamps {
-            list.flush_pending_barriers();
-            marked(&list.list, &list.zones, key, scope, label);
-        } else {
-            list.zones.key.store(key, Ordering::Relaxed);
-        }
+        list.flush_pending_barriers();
+        marked(&list.list, &list.zones, key, scope, name(), timed);
     }
 }
 
@@ -321,20 +303,22 @@ fn marked(
     key: u64,
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    timed: bool,
 ) {
+    let limit = limit(timed);
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = timed || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
+            m.stamps = stamps(limit as u32 + 2);
             m.on = m.stamps.is_some();
         }
     }
     if !m.on {
         return;
     }
-    if m.marks.len() == limit() {
+    if m.marks.len() == limit {
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -349,9 +333,6 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
-    if crate::pix::markers() && list.zones.pix_open.swap(false, Ordering::Relaxed) {
-        crate::pix::end_event(&list.list);
-    }
     if !on() {
         return;
     }
@@ -436,10 +417,8 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if crate::pix::markers() {
-        crate::pix::begin_event(list, name);
-    }
-    if !on() || !(times() || larp_tracy::connected()) {
+    let timed = times();
+    if !timed && !(larp_tracy::ON && larp_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -459,16 +438,13 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     (layer.list, layer.queue, layer.ahead, layer.prepended, layer.at) =
         (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
+    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name), timed);
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
-    if crate::pix::markers() {
-        crate::pix::end_event(list);
-    }
     if !on() {
         return;
     }
@@ -762,14 +738,10 @@ struct Sum {
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
-/// Ticks by the title's phase the work was recorded under (`""`: none
-/// named), per host queue, since the last report.
-static PHASES: [Mutex<Option<std::collections::HashMap<&'static str, u64>>>; 2] = [const { Mutex::new(None) }; 2];
-
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
-    let mut held = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let sums = held.get_or_insert_with(Default::default);
+    let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let sums = sums.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
         let s = match sums.get_mut(mark.name.as_ref()) {
@@ -779,12 +751,6 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
-    }
-    drop(held);
-    let mut phases = PHASES[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let phases = phases.get_or_insert_with(Default::default);
-    for (k, mark) in marks.iter().enumerate() {
-        *phases.entry(mark.scope.unwrap_or("")).or_default() += t[k + 1].saturating_sub(t[k]);
     }
 }
 
@@ -905,71 +871,6 @@ fn between(queue: usize, late: u64) -> Gaps {
     gaps
 }
 
-/// With the card's time by what ran: the same time by the title's render
-/// phase the work was recorded under, per queue, and by class of work
-/// (dispatches, draws, the layer's own); and with `LARP_CARD_TIMES_FILE`
-/// naming a file, every kind of `all` appended to it as tab-separated
-/// lines (ms a frame, stretches a frame, longest ms, name) under a line
-/// with the frames.
-fn by_phase_and_class(frames: f64, all: &[(f64, f64, f64, String)]) {
-    let mut lines: Vec<String> = Vec::new();
-    for queue in 0..2 {
-        let Some(phases) = PHASES[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            continue;
-        };
-        let Some(hz) = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0) else {
-            continue;
-        };
-        let mut phases: Vec<(&str, f64)> = phases.into_iter().map(|(n, t)| (n, t as f64 * 1e3 / hz as f64 / frames)).collect();
-        phases.sort_by(|a, b| b.1.total_cmp(&a.1));
-        lines.push(format!(
-            "{} queue: {}",
-            crate::queues::name(queue),
-            phases.iter().map(|(n, ms)| format!("{} {ms:.3}", if n.is_empty() { "no phase named" } else { n })).collect::<Vec<_>>().join("; ")
-        ));
-    }
-    let mut classes = [(0.0f64, 0usize); 4];
-    for (ms, _, _, name) in all {
-        if name.starts_with(BETWEEN) {
-            continue;
-        }
-        let class = if name.starts_with("compute ") {
-            0
-        } else if name.starts_with(DRAWS) {
-            1
-        } else if name.starts_with("layer") {
-            2
-        } else {
-            3
-        };
-        classes[class].0 += ms;
-        classes[class].1 += 1;
-    }
-    tracing::info!(
-        "the card's time by the title's phase (LARP_CARD_TIMES), ms a frame over {frames:.0} frames: {}; by class on both queues: \
-         dispatches {:.3} in {} kinds, draws {:.3} in {}, the layer's own {:.3} in {}, other {:.3} in {}",
-        lines.join(" | "),
-        classes[0].0,
-        classes[0].1,
-        classes[1].0,
-        classes[1].1,
-        classes[2].0,
-        classes[2].1,
-        classes[3].0,
-        classes[3].1,
-    );
-    if let Some(path) = std::env::var_os("LARP_CARD_TIMES_FILE").filter(|p| !p.is_empty()) {
-        use std::io::Write;
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let mut text = format!("# frames {frames:.0}\n");
-            for (ms, n, longest, name) in all {
-                text.push_str(&format!("{ms:.4}\t{n:.2}\t{longest:.3}\t{name}\n"));
-            }
-            let _ = file.write_all(text.as_bytes());
-        }
-    }
-}
-
 /// With `LARP_CARD_TIMES`, behind the frame line: the card's time since
 /// the last report by what ran, over the frames presented since. Per queue the sum of all
 /// stretches a frame and the marks full lists did not take; then the
@@ -1006,6 +907,10 @@ pub(crate) fn report() {
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
+            #[cfg(feature = "replay")]
+            if matches!(name.as_str(), "aa-A" | "aa-B" | "ab-A" | "ab-B") {
+                tracing::info!(arm = name.as_str(), queue, hz, ticks = s.ticks, samples = s.stretches, "live RCAS dispatch timing");
+            }
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
@@ -1057,7 +962,6 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
-    by_phase_and_class(frames, &all);
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
@@ -1080,20 +984,6 @@ pub(crate) fn report() {
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
-    crate::draw::promoted_srv_report(frames);
-    let top_compute: Vec<String> = all
-        .iter()
-        .filter(|(_, _, _, name)| name.starts_with("compute "))
-        .take(80)
-        .map(|(ms, n, _, name)| format!("{name} {ms:.3} ({n:.1})"))
-        .collect();
-    if !top_compute.is_empty() {
-        tracing::info!(
-            "top compute dispatches (LARP_CARD_TIMES), heaviest {} as ms a frame: {}",
-            top_compute.len(),
-            top_compute.join("; ")
-        );
-    }
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \
@@ -1107,28 +997,35 @@ pub(crate) fn report() {
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
 
-/// What a pipeline's work goes under: its programs, each by [`program`]
-/// and joined by " + ". Made once per pipeline and kept.
+/// Build a single permanent label per pipeline. Look up borrowed hashes
+/// and append directly, without a temporary vector or per-stage strings.
 pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
     Cow::Borrowed(p.card_name.get_or_init(|| {
-        let programs: Vec<Cow<'static, str>> = p.stages.iter().map(|s| program(s.shader.stage, &s.shader.hash)).collect();
-        let text = match (p.compute, programs.is_empty()) {
-            (true, true) => "dispatches".to_owned(),
-            (true, false) => programs.join(" + "),
-            (false, true) => "draws".to_owned(),
-            (false, false) => format!("{DRAWS}{}", programs.join(" + ")),
-        };
+        if p.stages.is_empty() {
+            return if p.compute { "dispatches" } else { "draws" };
+        }
+        let names = program_names();
+        let timed = times();
+        let mut text = String::with_capacity(DRAWS.len() + 32 * p.stages.len());
+        if !p.compute {
+            text.push_str(DRAWS);
+        }
+        for (i, s) in p.stages.iter().enumerate() {
+            if i != 0 {
+                text.push_str(" + ");
+            }
+            append_program(&mut text, names, s.shader.stage, &s.shader.hash, timed);
+        }
         Box::leak(text.into_boxed_str())
     }))
 }
 
-/// A program's name in a mark: the name the names file gives its hash
-/// (`LARP_SHADER_NAMES`: a file of lines `hash<TAB>name`, read once),
-/// else its stage and hash. With the sums on, the stage and hash follow a
-/// name: the sums are read to find a program by.
-pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
-    static NAMES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
-    let names = NAMES.get_or_init(|| {
+type ProgramNames = std::collections::HashMap<String, String>;
+
+/// Read hash<TAB>name pairs once, keeping the last nonempty name for each hash.
+fn program_names() -> &'static ProgramNames {
+    static NAMES: OnceLock<ProgramNames> = OnceLock::new();
+    NAMES.get_or_init(|| {
         let text = std::env::var_os("LARP_SHADER_NAMES").and_then(|path| std::fs::read_to_string(path).ok());
         text.iter()
             .flat_map(|t| t.lines())
@@ -1138,10 +1035,50 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
                 (!name.is_empty()).then(|| (hash.to_owned(), name.to_owned()))
             })
             .collect()
-    });
+    })
+}
+
+/// With timing enabled the sums need the stage and hash even for a named program.
+fn append_program(text: &mut String, names: &ProgramNames, stage: &str, hash: &str, timed: bool) {
+    use std::fmt::Write;
     match names.get(hash) {
-        Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
-        Some(name) => Cow::Owned(name.clone()),
-        None => Cow::Owned(format!("{stage} {hash}")),
+        Some(name) if timed => write!(text, "{name} [{stage} {hash}]").unwrap(),
+        Some(name) => text.push_str(name),
+        None => write!(text, "{stage} {hash}").unwrap(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_matches_the_once_lock_with_or_without_the_cache() {
+        let expected = std::env::var("LARP_CARD_TIMES").is_ok_and(|s| !s.is_empty() && s != "0");
+        let state = AtomicU8::new(0);
+        let on = OnceLock::new();
+        assert_eq!(times_init(&state, &on), expected);
+        let byte = if crate::pipeline::hot_flags_cache() { 1 + u8::from(expected) } else { 0 };
+        assert_eq!(state.load(Ordering::Relaxed), byte);
+        assert_eq!(times(), expected);
+        assert_eq!(draws_by_pipeline(), expected);
+    }
+
+    #[test]
+    fn program_lookup_preserves_names_and_reuses_the_output_buffer() {
+        let names = ProgramNames::from([("abcd".into(), "sky".into())]);
+        let mut text = String::with_capacity(64);
+        let buffer = text.as_ptr();
+        for (hash, timed, expected) in [
+            ("abcd", false, "sky"),
+            ("abcd", true, "sky [pixel abcd]"),
+            ("ef01", false, "pixel ef01"),
+            ("ef01", true, "pixel ef01"),
+        ] {
+            text.clear();
+            append_program(&mut text, &names, "pixel", hash, timed);
+            assert_eq!(text, expected);
+            assert_eq!(text.as_ptr(), buffer);
+        }
     }
 }

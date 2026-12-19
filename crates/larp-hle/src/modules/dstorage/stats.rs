@@ -359,4 +359,18 @@ mod on {
         store::report();
     }
 
+    #[test]
+    fn head_stats_keep_the_highest_count_only_until_drained() {
+        let heads = HeadStats::new();
+        heads.bypassed(1);
+        heads.bypassed(4);
+        heads.bypassed(2);
+        heads.capped_starts.store(1, Relaxed);
+        heads.capped_probes.store(3, Relaxed);
+        assert_eq!(heads.drain(), (4, 1, 3));
+        assert_eq!(heads.drain(), (0, 0, 0));
+
+        heads.bypassed(1);
+        assert_eq!(heads.drain(), (1, 0, 0));
+    }
 }

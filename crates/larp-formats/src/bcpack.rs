@@ -1,4 +1,4 @@
-//! BCPack texture decoding via fast-bcpack (vodka#470).
+//! BCPack texture decoding via Sergey Aksenov's fast-bcpack (vodka#470).
 //! BC2 needs separate tables that the title does not use.
 
 pub use fast_bcpack::{Error, TABLES_SIZE};
@@ -106,3 +106,6 @@ fn decode_controls(
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod parity;
