@@ -56,11 +56,23 @@ fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
         .with_context(|| format!("Parsing {name} release metadata"))
 }
 
+fn channel_version(tag: &str, prerelease: bool) -> Option<SemVer> {
+    if !prerelease {
+        return stable(tag);
+    }
+    let current = parse_semver(CURRENT_VERSION)?;
+    let v = parse_semver(tag)?;
+    let n = v.pre.strip_prefix("beta.")?.parse::<u32>().ok()?;
+    (current.pre.starts_with("beta.")
+        && tag == format!("v{}.{}.{}-beta.{n}", v.major, v.minor, v.patch))
+        .then_some(v)
+}
+
 fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
     let tag = release.tag_name.as_str();
     ensure!(
-        !release.draft && !release.prerelease && stable(tag).is_some(),
-        "Expected a stable release"
+        !release.draft && channel_version(tag, release.prerelease).is_some(),
+        "Unexpected release channel"
     );
     if let Some(expected) = requested {
         ensure!(
@@ -90,7 +102,7 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
         );
         Ok(file)
     };
-    let zip = asset(ASSET_NAME)?;
+    let zip = asset(&format!("GuinnessLauncher-{tag}-win64.zip"))?;
     let sums = asset(CHECKSUMS_NAME)?;
     ensure!(
         (1..=MAX_RELEASE_ZIP).contains(&zip.size) && (1..=65536).contains(&sums.size),
@@ -119,6 +131,15 @@ pub(super) fn release(source: Source, tag: Option<&str>) -> Result<UpdateInfo> {
         Some(tag) => {
             ensure!(stable(tag).is_some(), "Invalid release tag");
             format!("/tags/{tag}")
+        }
+        None if CURRENT_VERSION.contains("-beta.") => {
+            let releases: Vec<GitHubRelease> = fetch(source, "?per_page=100")?;
+            let latest = releases.into_iter()
+                .filter(|r| !r.draft)
+                .filter_map(|r| channel_version(&r.tag_name, r.prerelease).map(|v| (v, r)))
+                .max_by(|a, b| a.0.cmp(&b.0))
+                .context("No Guinness release found")?;
+            return info(source, latest.1, None);
         }
         None => "/latest".to_owned(),
     };

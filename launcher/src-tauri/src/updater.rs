@@ -424,7 +424,7 @@ fn download_verified_zip(
     let asset_url = info
         .asset_url
         .as_deref()
-        .context("Release is missing vodka-win64.zip")?;
+        .context("Release is missing the Guinness archive")?;
     ensure!(
         allowed_update_url(asset_url),
         "Refusing download from an unknown host"
@@ -454,8 +454,9 @@ fn download_verified_zip(
         sums_resp.status()
     );
     let sums_text = history::response_text(sums_resp, 64 * 1024).context("Reading SHA256SUMS.txt")?;
-    let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
-        .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
+    let package = format!("GuinnessLauncher-v{}-win64.zip", info.latest_version);
+    let expected_hash = parse_checksum(&sums_text, &package)
+        .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {package}"))?;
 
     emit_progress(
         app,
@@ -465,7 +466,7 @@ fn download_verified_zip(
         info.asset_size,
     );
     let mut response = retry_interrupted_get(|| client.get(asset_url).send())
-        .context("Downloading vodka-win64.zip")?;
+        .context("Downloading Guinness")?;
     ensure!(
         response.status().is_success(),
         "Update download returned HTTP {}",
@@ -531,7 +532,7 @@ fn verify_checksum(hasher: Sha256, expected_hash: &str) -> Result<()> {
     let actual_hash = format!("{:x}", hasher.finalize());
     ensure!(
         actual_hash.eq_ignore_ascii_case(expected_hash),
-        "SHA-256 mismatch for {ASSET_NAME}: expected {expected_hash}, got {actual_hash}"
+        "SHA-256 mismatch for the Guinness archive: expected {expected_hash}, got {actual_hash}"
     );
     Ok(())
 }
