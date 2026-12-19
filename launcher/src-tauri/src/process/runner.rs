@@ -349,13 +349,13 @@ impl Runner {
         }
         if report.diagnostics.preparation.console_rejected {
             anyhow::bail!(
-                "The selected vodka.exe is from an older release that does not support --console. Choose the bundled vodka.exe in Settings → Launcher → Folders → VODKA core."
+                "The selected guinness.exe is from an older release that does not support --console. Choose the bundled guinness.exe in Settings → Launcher → Folders → Guinness core."
             );
         }
         if report.unknown_prepare {
             ensure!(
                 mode != "balanced",
-                "Balanced requires a newer VODKA core. Update or choose Fast or Full."
+                "Balanced requires a newer Guinness core. Update or choose Fast or Full."
             );
         }
         Ok(report.unknown_prepare)

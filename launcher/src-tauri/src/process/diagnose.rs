@@ -97,7 +97,7 @@ pub(super) fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> Stri
         at.push('…');
     }
     format!(
-        "{} stopped on an internal VODKA error{code}: {at}. Update VODKA to the latest version; if it still happens, report it on GitHub with your logs (System → Logs → Open Logs Folder).",
+        "{} stopped on an internal Guinness error{code}: {at}. Update Guinness to the latest version; if it still happens, report it on GitHub with your logs (System → Logs → Open Logs Folder).",
         kind.label()
     )
 }
@@ -199,7 +199,7 @@ pub(super) fn diagnose_run(
         && let Some(import) = loader_failure_header(crash_tail).and_then(trapped_import)
     {
         return format!(
-            "VODKA could not resolve the import {import} (0xC0000409). See launcher.log for details."
+            "Guinness could not resolve the import {import} (0xC0000409). See launcher.log for details."
         );
     }
     // d3d12x::host_gpu_failed exits with DEVICE_REMOVED even when the
@@ -435,7 +435,7 @@ mod primary_tests {
         // Only a fail-fast exit defers to an exception of another code.
         assert_eq!(primary_exception(0xc000_0005, &tail), None);
         assert_eq!(primary_exception(101, &tail), None);
-        let own = "unhandled exception 0xc0000409 at vodka.exe+0x10";
+        let own = "unhandled exception 0xc0000409 at guinness.exe+0x10";
         assert_eq!(primary_exception(0xc000_0409, own), None);
         // First-chance and quoted headers are never the fault.
         for text in [

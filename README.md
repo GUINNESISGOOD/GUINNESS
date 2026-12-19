@@ -1,3 +1,7 @@
+# Guinness
+
+Guinness is based on [VODKA v0.8.1](https://github.com/skuza-oss/vodka/tree/v0.8.1), including its launcher. The upstream documentation and credits follow. Upstream downloads install VODKA.
+
 # VODKA
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
